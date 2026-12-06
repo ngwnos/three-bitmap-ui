@@ -22,6 +22,7 @@ export const createBitmapDataTexture = (data: Uint8Array, width: number, height:
 }
 
 export class BitmapUiTextureUpload {
+  private readonly texture: THREE.DataTexture
   private damage: Rect | null = null
   private fullUpload = true
   private version: number
@@ -29,7 +30,8 @@ export class BitmapUiTextureUpload {
   private patch: { texture: THREE.DataTexture; data: Uint8Array; width: number; height: number } | null = null
   private readonly origin = new THREE.Vector2()
 
-  constructor(private readonly texture: THREE.DataTexture) {
+  constructor(texture: THREE.DataTexture) {
+    this.texture = texture
     this.version = texture.version
     texture.addEventListener('dispose', this.reset)
   }
