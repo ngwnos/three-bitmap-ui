@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 
 import { Button, FrequencyAnalyzer, SegmentedControl, Stepper } from './component'
+import { createBitmapUiElement } from './element'
 import { createBitmapUiSurface } from './surface'
 import { createRichTextLayout, type ResolvedTextStyle } from './text-layout'
 import type {
@@ -125,6 +126,62 @@ const getPixel = (snapshot: { readonly width: number; readonly rgba: Uint8Array 
 }
 
 describe('bitmap ui engine', () => {
+  it('applies size, font, and document changes in one texture update', () => {
+    const document: BitmapUiDocument = { root: { kind: 'text', id: 'root', text: 'old' } }
+    const element = createBitmapUiElement({
+      id: 'batch', font: TALL_FONT, palette: TEST_PALETTE, document, logicalWidth: 32, logicalHeight: 24,
+    })
+    try {
+      const version = element.texture.version
+      element.updateSettings({ logicalWidth: 32, logicalHeight: 24, pixelScale: 1, defaultLineGap: 0 })
+      element.setCaretVisible(false)
+      expect(element.texture.version).toBe(version)
+      element.updateSettings({
+        logicalWidth: 64, font: SHORT_FONT, document: { root: { kind: 'text', id: 'root', text: 'new' } },
+      })
+      expect(element.texture.version).toBe(version + 1)
+      expect(element.exportDebugSnapshot()).toMatchObject({ width: 64, height: 24, font: { id: SHORT_FONT.id } })
+    } finally {
+      element.dispose()
+    }
+  })
+
+  it('repaints caret changes identically to a full paint across clipped siblings', () => {
+    const document: BitmapUiDocument = {
+      fields: { first: { type: 'input', value: 'first' }, second: { type: 'input', value: 'other' } },
+      root: {
+        kind: 'view', id: 'root', direction: 'column',
+        children: [
+          { kind: 'input', id: 'first', fieldId: 'first', width: 60, height: 20 },
+          { kind: 'input', id: 'second', fieldId: 'second', width: 60, height: 20 },
+        ],
+      },
+    }
+    const element = createBitmapUiElement({
+      id: 'caret', font: TALL_FONT, palette: TEST_PALETTE, document, logicalWidth: 64, logicalHeight: 44,
+    })
+    try {
+      const assertMatchesFullPaint = () => {
+        const incremental = element.exportSnapshot().rgba
+        element.setDocument(document)
+        expect(element.exportSnapshot().rgba).toEqual(incremental)
+      }
+      const initial = element.exportSnapshot().rgba
+      element.setFocusedFieldId('first')
+      expect(element.exportSnapshot().rgba).not.toEqual(initial)
+      assertMatchesFullPaint()
+      element.handleKeyDown({ key: 'ArrowLeft' })
+      assertMatchesFullPaint()
+      element.setFocusedFieldId('second')
+      assertMatchesFullPaint()
+      element.setCaretVisible(false)
+      expect(element.exportSnapshot().rgba).toEqual(initial)
+      assertMatchesFullPaint()
+    } finally {
+      element.dispose()
+    }
+  })
+
   it('aligns mixed rich text runs on a shared baseline', () => {
     const layout = createRichTextLayout(
       [

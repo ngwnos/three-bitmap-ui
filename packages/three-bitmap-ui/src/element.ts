@@ -237,11 +237,14 @@ export type BitmapUiElementSettings = {
   readonly defaultLineGap?: number
 }
 
+export type BitmapUiElementUpdate = Partial<Omit<BitmapUiElementSettings, 'id'>>
+
 export type BitmapUiElement = {
   readonly id: string
   readonly texture: THREE.DataTexture
   exportSnapshot: () => { readonly width: number; readonly height: number; readonly rgba: Uint8Array }
   exportDebugSnapshot: () => BitmapUiDebugSnapshot
+  updateSettings: (settings: BitmapUiElementUpdate) => void
   setLogicalSize: (size: { readonly logicalWidth: number; readonly logicalHeight: number }) => void
   setDocument: (document: BitmapUiDocument) => void
   setFont: (font: BitmapUiFontAtlas) => void
@@ -1630,6 +1633,13 @@ const blendPixel = (
   const scaledAlpha = clamp(Math.round(color.a * alphaScale), 0, 255)
   if (scaledAlpha <= 0) return
   const offset = (y * width + x) * 4
+  if (scaledAlpha === 255) {
+    buffer[offset] = Math.round(color.r)
+    buffer[offset + 1] = Math.round(color.g)
+    buffer[offset + 2] = Math.round(color.b)
+    buffer[offset + 3] = 255
+    return
+  }
   const destinationAlpha = buffer[offset + 3] ?? 0
   const srcAlpha = scaledAlpha / 255
   const dstAlpha = destinationAlpha / 255
@@ -1850,6 +1860,7 @@ const renderNode = (
   const clipRect = node.clip ? intersectRect(parentClip ?? node.box, node.contentBox) : parentClip
   fillRect(buffer, width, height, node.box, node.backgroundColor, parentClip)
   strokeRect(buffer, width, height, node.box, node.borderWidth, node.borderColor, parentClip)
+  if (node.clip && !clipRect) return
 
   if (node.kind === 'view') {
     if (node.gradient) {
@@ -1895,6 +1906,7 @@ const renderNode = (
     const textClip = node.overflow !== 'visible'
       ? intersectRect(clipRect ?? node.contentBox, node.contentBox)
       : clipRect
+    if (node.overflow !== 'visible' && !textClip) return
     const textScrollOffset = node.overflow === 'scroll' ? node.scrollOffset : 0
     drawTextLayout(buffer, width, height, node.font, node.pixelScale, node.textLayout, node.contentBox, node.textAlign, node.textColor, textClip, textScrollOffset)
     return
@@ -1904,6 +1916,7 @@ const renderNode = (
     const richTextClip = node.overflow !== 'visible'
       ? intersectRect(clipRect ?? node.contentBox, node.contentBox)
       : clipRect
+    if (node.overflow !== 'visible' && !richTextClip) return
     const richTextScrollOffset = node.overflow === 'scroll' ? node.scrollOffset : 0
     drawRichTextLayout(buffer, width, height, node.richTextLayout, node.contentBox, node.textAlign, richTextClip, richTextScrollOffset)
     return
@@ -1982,6 +1995,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
   private readonly dynamicRegions = new Map<string, DynamicRegionPainter>()
   private resolvedDynamicRects = new Map<string, DynamicRegionRect>()
   private readonly frequencyAnalyzerStates = new Map<string, FrequencyAnalyzerPaintState>()
+  private hasAnimatedGradient = false
 
   constructor(settings: BitmapUiElementSettings) {
     this.id = settings.id
@@ -2013,7 +2027,6 @@ class BitmapUiElementImpl implements BitmapUiElement {
     this.texture.image.data = this.pixelBuffer
     this.texture.image.width = this.textureWidth
     this.texture.image.height = this.textureHeight
-    this.texture.needsUpdate = true
   }
 
   private syncFieldsFromDocument(): void {
@@ -2054,20 +2067,9 @@ class BitmapUiElementImpl implements BitmapUiElement {
 
   private rebuild(): void {
     if (this.disposed) return
-    this.pixelBuffer.fill(0)
     this.fieldHits = []
     this.interactionHits = []
     this.fieldOrder = []
-    this.frequencyAnalyzerStates.clear()
-    const backgroundColor = resolveDocumentBackgroundColor(this.document, this.palette)
-    fillRect(
-      this.pixelBuffer,
-      this.textureWidth,
-      this.textureHeight,
-      { x: 0, y: 0, width: this.textureWidth, height: this.textureHeight },
-      backgroundColor,
-      null,
-    )
 
     const layoutContext: MeasureContext = {
       defaultTextStyle: {
@@ -2104,20 +2106,71 @@ class BitmapUiElementImpl implements BitmapUiElement {
       this.pressedInteractionId = null
     }
     this.lastResolvedRoot = rootNode
+    this.resolveDynamicRects(rootNode)
+    this.paint()
+  }
+
+  private paint(damage?: Rect): void {
+    const root = this.lastResolvedRoot
+    if (this.disposed || !root) return
+    const surface = { x: 0, y: 0, width: this.textureWidth, height: this.textureHeight }
+    const region = damage ? intersectRect(surface, damage) : surface
+    if (!region) return
+
+    if (damage) {
+      for (let y = region.y; y < region.y + region.height; y += 1) {
+        const start = (y * this.textureWidth + region.x) * 4
+        this.pixelBuffer.fill(0, start, start + region.width * 4)
+      }
+    } else {
+      this.pixelBuffer.fill(0)
+      this.frequencyAnalyzerStates.clear()
+    }
+    fillRect(
+      this.pixelBuffer,
+      this.textureWidth,
+      this.textureHeight,
+      region,
+      resolveDocumentBackgroundColor(this.document, this.palette),
+      null,
+    )
     renderNode(
       this.pixelBuffer,
       this.textureWidth,
       this.textureHeight,
-      rootNode,
+      root,
       this.fields,
       this.focusedFieldId,
       this.caretVisible,
-      { x: 0, y: 0, width: this.textureWidth, height: this.textureHeight },
-      this.frequencyAnalyzerStates,
+      region,
+      damage ? null : this.frequencyAnalyzerStates,
     )
-    this.resolveDynamicRects(rootNode)
-    this.paintDynamicRegions()
+    if (!damage) this.paintDynamicRegions()
     this.texture.needsUpdate = true
+  }
+
+  private repaintFields(...fieldIds: readonly (string | null)[]): void {
+    let damage: Rect | undefined
+    for (const hit of this.fieldHits) {
+      if (!fieldIds.includes(hit.fieldId)) continue
+      const box = hit.contentBox
+      if (!damage) {
+        damage = box
+        continue
+      }
+      const x = Math.min(damage.x, box.x)
+      const y = Math.min(damage.y, box.y)
+      damage = {
+        x,
+        y,
+        width: Math.max(damage.x + damage.width, box.x + box.width) - x,
+        height: Math.max(damage.y + damage.height, box.y + box.height) - y,
+      }
+    }
+    if (!damage) return
+    // Dynamic painters need their full backing pixels when the caret changes.
+    const needsFullPaint = this.hasAnimatedGradient || this.dynamicRegions.size > 0 || this.frequencyAnalyzerStates.size > 0
+    this.paint(needsFullPaint ? undefined : damage)
   }
 
   exportSnapshot(): { readonly width: number; readonly height: number; readonly rgba: Uint8Array } {
@@ -2158,37 +2211,54 @@ class BitmapUiElementImpl implements BitmapUiElement {
     }
   }
 
-  setLogicalSize(size: { readonly logicalWidth: number; readonly logicalHeight: number }): void {
-    this.logicalWidth = clamp(Math.round(size.logicalWidth), 1, MAX_LOGICAL_TEXTURE_WIDTH)
-    this.logicalHeight = clamp(Math.round(size.logicalHeight), 1, MAX_LOGICAL_TEXTURE_HEIGHT)
-    this.resizeTexture(this.logicalWidth, this.logicalHeight)
+  updateSettings(settings: BitmapUiElementUpdate): void {
+    if (this.disposed) return
+    const width = clamp(Math.round(settings.logicalWidth ?? this.logicalWidth), 1, MAX_LOGICAL_TEXTURE_WIDTH)
+    const height = clamp(Math.round(settings.logicalHeight ?? this.logicalHeight), 1, MAX_LOGICAL_TEXTURE_HEIGHT)
+    const pixelScale = clamp(Math.round(settings.pixelScale ?? this.pixelScale), 1, 8)
+    const lineGap = Math.max(0, Math.round(settings.defaultLineGap ?? this.defaultLineGap))
+    if (
+      width === this.logicalWidth && height === this.logicalHeight
+      && pixelScale === this.pixelScale && lineGap === this.defaultLineGap
+      && settings.font === undefined && settings.palette === undefined && settings.document === undefined
+    ) return
+
+    this.logicalWidth = width
+    this.logicalHeight = height
+    this.pixelScale = pixelScale
+    this.defaultLineGap = lineGap
+    this.font = settings.font ?? this.font
+    this.palette = settings.palette ?? this.palette
+    if (settings.document) {
+      this.document = settings.document
+      this.syncFieldsFromDocument()
+    }
+    this.resizeTexture(width, height)
     this.rebuild()
+  }
+
+  setLogicalSize(size: { readonly logicalWidth: number; readonly logicalHeight: number }): void {
+    this.updateSettings(size)
   }
 
   setDocument(document: BitmapUiDocument): void {
-    this.document = document
-    this.syncFieldsFromDocument()
-    this.rebuild()
+    this.updateSettings({ document })
   }
 
   setFont(font: BitmapUiFontAtlas): void {
-    this.font = font
-    this.rebuild()
+    this.updateSettings({ font })
   }
 
   setPalette(palette: BitmapUiPalette): void {
-    this.palette = palette
-    this.rebuild()
+    this.updateSettings({ palette })
   }
 
   setPixelScale(pixelScale: number): void {
-    this.pixelScale = clamp(Math.round(pixelScale), 1, 8)
-    this.rebuild()
+    this.updateSettings({ pixelScale })
   }
 
   setDefaultLineGap(lineGap: number): void {
-    this.defaultLineGap = Math.max(0, Math.round(lineGap))
-    this.rebuild()
+    this.updateSettings({ defaultLineGap: lineGap })
   }
 
   getTextureWidth(): number {
@@ -2278,22 +2348,20 @@ class BitmapUiElementImpl implements BitmapUiElement {
   handlePointerDown(position: { readonly x: number; readonly y: number }): BitmapUiPointerResult {
     const fieldHit = selectTopHit(this.fieldHits, position)
     this.updateHoveredInteraction(position)
-    let didChange = false
 
     if (fieldHit) {
-      didChange = this.focusField(fieldHit.fieldId) || didChange
-      didChange = this.setCaretPositionFromPointer(fieldHit, position) || didChange
-      didChange = this.pressedInteractionId !== null || didChange
+      const previousFocus = this.focusedFieldId
+      const focusChanged = this.focusField(fieldHit.fieldId)
+      const caretChanged = this.setCaretPositionFromPointer(fieldHit, position)
       this.pressedInteractionId = null
-      if (didChange) this.rebuild()
+      if (this.caretVisible && (focusChanged || caretChanged)) {
+        this.repaintFields(previousFocus, fieldHit.fieldId)
+      }
       return this.buildPointerResult(true, position)
     }
 
     const interactionHit = selectTopHit(this.interactionHits, position)
-    const previousPressedInteractionId = this.pressedInteractionId
     this.pressedInteractionId = interactionHit?.interactionId ?? null
-    didChange = this.pressedInteractionId !== previousPressedInteractionId || didChange
-    if (didChange) this.rebuild()
     return this.buildPointerResult(Boolean(interactionHit), position)
   }
 
@@ -2324,8 +2392,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
     const nextIndex = currentIndex < 0
       ? (backward ? this.fieldOrder.length - 1 : 0)
       : (currentIndex + (backward ? -1 : 1) + this.fieldOrder.length) % this.fieldOrder.length
-    this.focusedFieldId = this.fieldOrder[nextIndex] ?? null
-    this.rebuild()
+    this.setFocusedFieldId(this.fieldOrder[nextIndex] ?? null)
     return this.focusedFieldId !== null
   }
 
@@ -2372,7 +2439,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
     if (nextCaret === field.caret) return false
     field.caret = nextCaret
     field.preferredColumn = null
-    this.rebuild()
+    if (this.caretVisible) this.repaintFields(this.focusedFieldId)
     return true
   }
 
@@ -2387,7 +2454,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
     if (nextCaret === field.caret) return false
     field.caret = nextCaret
     field.preferredColumn = null
-    this.rebuild()
+    if (this.caretVisible) this.repaintFields(this.focusedFieldId)
     return true
   }
 
@@ -2406,7 +2473,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
     if (nextCaret === field.caret) return false
     field.caret = nextCaret
     field.preferredColumn = preferredColumn
-    this.rebuild()
+    if (this.caretVisible) this.repaintFields(this.focusedFieldId)
     return true
   }
 
@@ -2490,8 +2557,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
           submittedFieldId: null,
         }
       case 'Escape': {
-        const consumed = this.focusField(null)
-        if (consumed) this.rebuild()
+        const consumed = this.setFocusedFieldId(null)
         return {
           consumed,
           focusedFieldId: this.focusedFieldId,
@@ -2584,24 +2650,27 @@ class BitmapUiElementImpl implements BitmapUiElement {
           : caretOption === 'end'
             ? nextValue.length
             : clamp(Math.round(caretOption), 0, nextValue.length)
-    const didChange = previousValue !== nextValue || field.caret !== nextCaret
+    const valueChanged = previousValue !== nextValue
+    const caretChanged = field.caret !== nextCaret
     field.value = nextValue
     field.caret = nextCaret
     field.preferredColumn = null
-    if (didChange) this.rebuild()
-    return didChange
+    if (valueChanged) this.rebuild()
+    else if (caretChanged && this.caretVisible && this.focusedFieldId === fieldId) this.repaintFields(fieldId)
+    return valueChanged || caretChanged
   }
 
   setFocusedFieldId(fieldId: string | null): boolean {
+    const previousFocus = this.focusedFieldId
     const didChange = this.focusField(fieldId)
-    if (didChange) this.rebuild()
+    if (didChange && this.caretVisible) this.repaintFields(previousFocus, this.focusedFieldId)
     return didChange
   }
 
   setCaretVisible(visible: boolean): void {
     if (this.caretVisible === visible) return
     this.caretVisible = visible
-    this.rebuild()
+    if (this.focusedFieldId) this.repaintFields(this.focusedFieldId)
   }
 
   registerDynamicRegion(nodeId: string, painter: DynamicRegionPainter): void {
@@ -2625,12 +2694,13 @@ class BitmapUiElementImpl implements BitmapUiElement {
 
   private resolveDynamicRects(root: ResolvedNode): void {
     this.resolvedDynamicRects.clear()
-    if (this.dynamicRegions.size === 0) return
+    this.hasAnimatedGradient = false
     const walk = (node: ResolvedNode): void => {
       if (this.dynamicRegions.has(node.nodeId)) {
         const cb = node.contentBox
         this.resolvedDynamicRects.set(node.nodeId, { x: cb.x, y: cb.y, width: cb.width, height: cb.height })
       }
+      if (node.kind === 'view' && node.gradient?.animatedDither) this.hasAnimatedGradient = true
       if (node.kind === 'view' || node.kind === 'table') {
         for (const child of node.children) walk(child)
       }

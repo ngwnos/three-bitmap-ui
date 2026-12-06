@@ -5,7 +5,7 @@ type FloatNode = ReturnType<typeof float>
 const writeFloat = (node: FloatNode, value: number): void => {
   ;(node as unknown as { value: number }).value = value
 }
-import { type BitmapUiElement, createBitmapUiElement } from './element'
+import { type BitmapUiElement, type BitmapUiElementUpdate, createBitmapUiElement } from './element'
 import type {
   BitmapUiDebugSnapshot,
   BitmapUiDocument,
@@ -28,6 +28,7 @@ type BitmapUiSurface = {
   readonly contentTexture: THREE.DataTexture
   exportSnapshot: () => { readonly width: number; readonly height: number; readonly rgba: Uint8Array }
   exportDebugSnapshot: () => BitmapUiDebugSnapshot
+  updateSettings: (settings: BitmapUiElementUpdate) => void
   setLogicalSize: (size: { readonly logicalWidth: number; readonly logicalHeight: number }) => void
   setDocument: (document: BitmapUiDocument) => void
   setFont: (font: BitmapUiFontAtlas) => void
@@ -166,6 +167,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
     const snapshot = this.element.exportDebugSnapshot()
     return { ...snapshot, offsetX: this.offsetX, offsetY: this.offsetY }
   }
+  updateSettings(settings: BitmapUiElementUpdate): void { this.element.updateSettings(settings) }
   setLogicalSize(size: { readonly logicalWidth: number; readonly logicalHeight: number }): void {
     this.element.setLogicalSize(size)
   }
