@@ -90,12 +90,15 @@ let blueNoiseData: Uint8Array | null = null
 let blueNoiseSize = 0
 let blueNoiseLoading = false
 
+export const isBlueNoiseReady = (): boolean => blueNoiseData !== null
+
 export const loadBlueNoiseTexture = (url: string): void => {
   if (blueNoiseData || blueNoiseLoading) return
   blueNoiseLoading = true
   const img = new Image()
   img.crossOrigin = 'anonymous'
   img.onload = () => {
+    blueNoiseLoading = false
     const canvas = document.createElement('canvas')
     canvas.width = img.width
     canvas.height = img.height
@@ -109,6 +112,7 @@ export const loadBlueNoiseTexture = (url: string): void => {
       blueNoiseData[i] = imageData.data[i * 4]! // R channel
     }
   }
+  img.onerror = () => { blueNoiseLoading = false }
   img.src = url
 }
 

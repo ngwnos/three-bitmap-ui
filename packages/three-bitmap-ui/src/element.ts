@@ -3,19 +3,20 @@ import type { WebGPURenderer } from 'three/webgpu'
 import { cloneColor, cloneFieldState, cloneFont, cloneResolvedNode } from './element-debug'
 import { clamp, intersectRect, rectContains, unionRect } from './element-geometry'
 import { BitmapUiTextureUpload, createBitmapDataTexture } from './element-texture'
+import { isBlueNoiseReady } from './gradient'
 import {
   layoutBitmapUiDocument,
   resolveDocumentBackgroundColor,
-  type FieldHit,
-  type InteractionHit,
+  type BitmapUiDocumentLayout,
+  type ResolvedFieldNode,
+  type ResolvedFrequencyAnalyzerNode,
   type InternalFieldState,
   type ResolvedNode,
 } from './element-layout'
 import {
+  createFrequencyAnalyzerPaintState,
   fillRect,
-  renderFrequencyAnalyzer,
-  renderNode,
-  restoreBufferRect,
+  renderPaintEntry,
   updateAnalyzerMagnitudes,
   type FrequencyAnalyzerPaintState,
 } from './element-paint'
@@ -88,24 +89,6 @@ export type BitmapUiElement = {
 const MAX_LOGICAL_TEXTURE_WIDTH = Math.max(1, Math.floor(BITMAP_UI_MAX_TEXTURE_COLUMNS / 3))
 const MAX_LOGICAL_TEXTURE_HEIGHT = Math.max(1, BITMAP_UI_MAX_TEXTURE_ROWS)
 
-const selectTopHit = <THit extends { readonly box: Rect; readonly zIndex: number; readonly order: number }>(
-  hits: readonly THit[],
-  position: { readonly x: number; readonly y: number },
-): THit | null => {
-  let match: THit | null = null
-  for (const hit of hits) {
-    if (!rectContains(hit.box, position.x, position.y)) continue
-    if (!match) {
-      match = hit
-      continue
-    }
-    if (hit.zIndex !== match.zIndex ? hit.zIndex > match.zIndex : hit.order > match.order) {
-      match = hit
-    }
-  }
-  return match
-}
-
 export class BitmapUiElementImpl implements BitmapUiElement {
   readonly id: string
   readonly texture: THREE.DataTexture
@@ -123,10 +106,8 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   private logicalWidth: number
   private logicalHeight: number
   private readonly fields = new Map<string, InternalFieldState>()
-  private fieldHits: readonly FieldHit[] = []
-  private interactionHits: readonly InteractionHit[] = []
+  private layout: BitmapUiDocumentLayout | null = null
   private fieldOrder: readonly string[] = []
-  private lastResolvedRoot: ResolvedNode | null = null
   private focusedFieldId: string | null = null
   private hoveredInteractionId: string | null = null
   private pressedInteractionId: string | null = null
@@ -134,7 +115,8 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   private disposed = false
   private readonly dynamicRegions = new Map<string, DynamicRegionPainter>()
   private resolvedDynamicRects = new Map<string, DynamicRegionRect>()
-  private readonly frequencyAnalyzerStates = new Map<string, FrequencyAnalyzerPaintState>()
+  private readonly frequencyAnalyzerStates = new Map<ResolvedFrequencyAnalyzerNode, FrequencyAnalyzerPaintState>()
+  private blueNoiseReady = false
   private hasAnimatedGradient = false
 
   constructor(settings: BitmapUiElementSettings) {
@@ -222,23 +204,29 @@ export class BitmapUiElementImpl implements BitmapUiElement {
       this.palette,
       this.fields,
     )
-    this.fieldHits = layout.fieldHits
-    this.interactionHits = layout.interactionHits
-    this.fieldOrder = layout.fieldOrder
-    if (this.hoveredInteractionId && !this.interactionHits.some((hit) => hit.interactionId === this.hoveredInteractionId)) {
+    this.layout = layout
+    this.fieldOrder = layout.fieldNodes.map((field) => field.fieldId)
+    if (this.hoveredInteractionId && !layout.hitRegions.some((hit) => hit.interactionId === this.hoveredInteractionId && hit.interactionBox)) {
       this.hoveredInteractionId = null
     }
-    if (this.pressedInteractionId && !this.interactionHits.some((hit) => hit.interactionId === this.pressedInteractionId)) {
+    if (this.pressedInteractionId && !layout.hitRegions.some((hit) => hit.interactionId === this.pressedInteractionId && hit.interactionBox)) {
       this.pressedInteractionId = null
     }
-    this.lastResolvedRoot = layout.root
+
+    this.frequencyAnalyzerStates.clear()
+    for (const entry of layout.paintEntries) {
+      if (entry.node.kind !== 'frequencyAnalyzer' || !entry.contentClip) continue
+      const state = createFrequencyAnalyzerPaintState(entry.node, entry.contentClip)
+      if (state) this.frequencyAnalyzerStates.set(entry.node, state)
+    }
+    this.blueNoiseReady = isBlueNoiseReady()
     this.resolveDynamicRects(layout.root)
     this.paint()
   }
 
   private paint(damage?: Rect): void {
-    const root = this.lastResolvedRoot
-    if (this.disposed || !root) return
+    const layout = this.layout
+    if (this.disposed || !layout) return
     const surface = { x: 0, y: 0, width: this.textureWidth, height: this.textureHeight }
     const region = damage ? intersectRect(surface, damage) : surface
     if (!region) return
@@ -250,7 +238,6 @@ export class BitmapUiElementImpl implements BitmapUiElement {
       }
     } else {
       this.pixelBuffer.fill(0)
-      this.frequencyAnalyzerStates.clear()
     }
     fillRect(
       this.pixelBuffer,
@@ -260,31 +247,34 @@ export class BitmapUiElementImpl implements BitmapUiElement {
       resolveDocumentBackgroundColor(this.document, this.palette),
       null,
     )
-    renderNode(
-      this.pixelBuffer,
-      this.textureWidth,
-      this.textureHeight,
-      root,
-      this.fields,
-      this.focusedFieldId,
-      this.caretVisible,
-      region,
-      damage ? null : this.frequencyAnalyzerStates,
-    )
-    if (!damage) this.paintDynamicRegions()
-    this.textureUpload.invalidate(damage ? region : undefined)
+    for (const entry of layout.paintEntries) {
+      renderPaintEntry(
+        this.pixelBuffer,
+        this.textureWidth,
+        this.textureHeight,
+        entry,
+        this.fields,
+        this.focusedFieldId,
+        this.caretVisible,
+        damage ? region : undefined,
+        this.frequencyAnalyzerStates,
+      )
+    }
+    this.paintDynamicRegions()
+    this.textureUpload.invalidate(damage && this.resolvedDynamicRects.size === 0 ? region : undefined)
   }
 
   private repaintFields(...fieldIds: readonly (string | null)[]): void {
+    if (!this.layout) return
     let damage: Rect | null = null
-    for (const hit of this.fieldHits) {
-      if (!fieldIds.includes(hit.fieldId)) continue
-      damage = unionRect(damage, hit.contentBox)
+    for (const { node, contentClip } of this.layout.paintEntries) {
+      if (contentClip && (node.kind === 'input' || node.kind === 'textarea') && fieldIds.includes(node.fieldId)) {
+        damage = unionRect(damage, contentClip)
+      }
     }
     if (!damage) return
-    // Dynamic painters need their full backing pixels when the caret changes.
-    const needsFullPaint = this.hasAnimatedGradient || this.dynamicRegions.size > 0 || this.frequencyAnalyzerStates.size > 0
-    this.paint(needsFullPaint ? undefined : damage)
+    // Arbitrary painters may depend on the full backing raster.
+    this.paint(this.hasAnimatedGradient || this.resolvedDynamicRects.size > 0 ? undefined : damage)
   }
 
   exportSnapshot(): { readonly width: number; readonly height: number; readonly rgba: Uint8Array } {
@@ -296,10 +286,10 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   }
 
   exportDebugSnapshot(): BitmapUiDebugSnapshot {
-    if (!this.lastResolvedRoot) {
+    if (!this.layout) {
       this.rebuild()
     }
-    const rootNode = this.lastResolvedRoot
+    const rootNode = this.layout?.root
     if (!rootNode) {
       throw new Error('Bitmap UI layout snapshot is unavailable.')
     }
@@ -388,8 +378,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   }
 
   getInteractionRole(interactionId: string): string | null {
-    const hit = this.interactionHits.find((h) => h.interactionId === interactionId)
-    return hit?.interactionRole ?? null
+    return this.layout?.interactionRoles.get(interactionId) ?? null
   }
 
   private buildPointerResult(consumed: boolean, localPosition: { readonly x: number; readonly y: number }, clickedInteractionId: string | null = null): BitmapUiPointerResult {
@@ -404,13 +393,20 @@ export class BitmapUiElementImpl implements BitmapUiElement {
     }
   }
 
-  private updateHoveredInteraction(localPosition: { readonly x: number; readonly y: number } | null): boolean {
-    const nextHoveredInteractionId = localPosition
-      ? selectTopHit(this.interactionHits, localPosition)?.interactionId ?? null
-      : null
-    if (nextHoveredInteractionId === this.hoveredInteractionId) return false
-    this.hoveredInteractionId = nextHoveredInteractionId
-    return true
+  private hitTest(position: { readonly x: number; readonly y: number }): {
+    readonly field: ResolvedFieldNode | null
+    readonly interactionId: string | null
+  } | null {
+    if (!this.layout) return null
+    const { hitRegions } = this.layout
+    const { x, y } = position
+    for (let index = hitRegions.length - 1; index >= 0; index -= 1) {
+      const hit = hitRegions[index]
+      const field = hit.fieldBox && rectContains(hit.fieldBox, x, y) ? hit.field : null
+      const interactionId = hit.interactionBox && rectContains(hit.interactionBox, x, y) ? hit.interactionId : null
+      if (field || interactionId) return { field, interactionId }
+    }
+    return null
   }
 
   private focusField(fieldId: string | null): boolean {
@@ -420,7 +416,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
     return true
   }
 
-  private setCaretPositionFromPointer(fieldHit: FieldHit, localPosition: { readonly x: number; readonly y: number }): boolean {
+  private setCaretPositionFromPointer(fieldHit: ResolvedFieldNode, localPosition: { readonly x: number; readonly y: number }): boolean {
     const fieldState = this.fields.get(fieldHit.fieldId)
     if (!fieldState) return false
     const previousCaret = fieldState.caret
@@ -460,8 +456,9 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   // All pointer methods receive element-local coordinates (0,0 = top-left of
   // this element's bitmap). The atlas or surface handles the coordinate transform.
   handlePointerDown(position: { readonly x: number; readonly y: number }): BitmapUiPointerResult {
-    const fieldHit = selectTopHit(this.fieldHits, position)
-    this.updateHoveredInteraction(position)
+    const hit = this.hitTest(position)
+    const fieldHit = hit?.field
+    this.hoveredInteractionId = hit?.interactionId ?? null
 
     if (fieldHit) {
       const previousFocus = this.focusedFieldId
@@ -474,18 +471,17 @@ export class BitmapUiElementImpl implements BitmapUiElement {
       return this.buildPointerResult(true, position)
     }
 
-    const interactionHit = selectTopHit(this.interactionHits, position)
-    this.pressedInteractionId = interactionHit?.interactionId ?? null
-    return this.buildPointerResult(Boolean(interactionHit), position)
+    this.pressedInteractionId = hit?.interactionId ?? null
+    return this.buildPointerResult(Boolean(this.pressedInteractionId), position)
   }
 
   handlePointerMove(position: { readonly x: number; readonly y: number }): BitmapUiPointerResult {
-    this.updateHoveredInteraction(position)
+    this.hoveredInteractionId = this.hitTest(position)?.interactionId ?? null
     return this.buildPointerResult(Boolean(this.hoveredInteractionId || this.pressedInteractionId), position)
   }
 
   handlePointerUp(position: { readonly x: number; readonly y: number }): BitmapUiPointerResult {
-    this.updateHoveredInteraction(position)
+    this.hoveredInteractionId = this.hitTest(position)?.interactionId ?? null
     const releasedInteractionId = this.pressedInteractionId
     const clickedInteractionId =
       releasedInteractionId && releasedInteractionId === this.hoveredInteractionId
@@ -561,7 +557,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
     if (!this.focusedFieldId) return false
     const field = this.fields.get(this.focusedFieldId)
     if (!field) return false
-    const hit = this.fieldHits.find((entry) => entry.fieldId === this.focusedFieldId)
+    const hit = this.layout?.fieldNodes.find((entry) => entry.fieldId === this.focusedFieldId)
     if (!hit) return false
     const { line } = findLineForCaret(hit.valueLayout, field.caret)
     const nextCaret = toEnd ? line.end : line.start
@@ -576,7 +572,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
     if (!this.focusedFieldId) return false
     const field = this.fields.get(this.focusedFieldId)
     if (!field || field.type !== 'textarea') return false
-    const hit = this.fieldHits.find((entry) => entry.fieldId === this.focusedFieldId)
+    const hit = this.layout?.fieldNodes.find((entry) => entry.fieldId === this.focusedFieldId)
     if (!hit) return false
     const current = findLineForCaret(hit.valueLayout, field.caret)
     const nextLineIndex = clamp(current.lineIndex + delta, 0, Math.max(0, hit.valueLayout.lines.length - 1))
@@ -797,22 +793,25 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   }
 
   rebuildDynamic(): void {
-    if (this.disposed || (this.dynamicRegions.size === 0 && this.frequencyAnalyzerStates.size === 0)) return
-    let changed = this.resolvedDynamicRects.size > 0
-    for (const state of this.frequencyAnalyzerStates.values()) {
-      const spectrumChanged = updateAnalyzerMagnitudes(state.node, state.magnitudes)
-      // The shared blue-noise image can finish loading between frames.
-      changed ||= spectrumChanged || state.node.dither === 'bluenoise'
-    }
-    if (!changed) return
+    if (this.disposed || (this.resolvedDynamicRects.size === 0 && this.frequencyAnalyzerStates.size === 0)) return
+
+    const blueNoiseReady = isBlueNoiseReady()
+    const blueNoiseChanged = blueNoiseReady !== this.blueNoiseReady
+    this.blueNoiseReady = blueNoiseReady
     let damage: Rect | null = null
     for (const state of this.frequencyAnalyzerStates.values()) {
-      restoreBufferRect(this.pixelBuffer, this.textureWidth, state.rect, state.basePixels)
-      renderFrequencyAnalyzer(this.pixelBuffer, this.textureWidth, state.node, state.rect, state.magnitudes)
-      damage = unionRect(damage, state.rect)
+      const spectrumChanged = updateAnalyzerMagnitudes(state.node, state.magnitudes)
+      if (spectrumChanged || (blueNoiseChanged && state.node.dither === 'bluenoise')) {
+        damage = unionRect(damage, state.rect)
+      }
     }
-    this.paintDynamicRegions()
-    this.textureUpload.invalidate(this.resolvedDynamicRects.size > 0 ? undefined : damage ?? undefined)
+
+    if (damage) {
+      this.paint(this.hasAnimatedGradient ? undefined : damage)
+    } else if (this.resolvedDynamicRects.size > 0) {
+      this.paintDynamicRegions()
+      this.textureUpload.invalidate()
+    }
   }
 
   prepareTexture(renderer: WebGPURenderer): void {
@@ -844,7 +843,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
   }
 
   getNodeRect(nodeId: string): { x: number; y: number; width: number; height: number } | null {
-    if (!this.lastResolvedRoot) return null
+    if (!this.layout) return null
     const walk = (node: ResolvedNode): { x: number; y: number; width: number; height: number } | null => {
       if (node.nodeId === nodeId) {
         const cb = node.contentBox
@@ -858,7 +857,7 @@ export class BitmapUiElementImpl implements BitmapUiElement {
       }
       return null
     }
-    return walk(this.lastResolvedRoot)
+    return walk(this.layout.root)
   }
 
   dispose(): void {

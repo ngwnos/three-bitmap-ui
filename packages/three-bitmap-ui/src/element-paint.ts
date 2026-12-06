@@ -1,10 +1,10 @@
 import { fillGradientRect, sampleGradientColor } from './gradient'
 import { clamp, intersectRect, rectContains } from './element-geometry'
 import type {
+  BitmapUiPaintEntry,
   InternalFieldState,
   ResolvedFieldNode,
   ResolvedFrequencyAnalyzerNode,
-  ResolvedNode,
   ResolvedRichTextLayout,
   RgbaByte,
 } from './element-layout'
@@ -14,7 +14,6 @@ import type { BitmapUiFontAtlas, BitmapUiTextAlign } from './types'
 export type FrequencyAnalyzerPaintState = {
   readonly node: ResolvedFrequencyAnalyzerNode
   readonly rect: Rect
-  readonly basePixels: Uint8Array
   readonly magnitudes: Float64Array
 }
 
@@ -39,33 +38,19 @@ export const updateAnalyzerMagnitudes = (node: ResolvedFrequencyAnalyzerNode, ma
   return changed
 }
 
-const captureBufferRect = (
-  buffer: Uint8Array,
-  bufferWidth: number,
-  rect: Rect,
-): Uint8Array => {
-  const snapshot = new Uint8Array(rect.width * rect.height * 4)
-  for (let row = 0; row < rect.height; row += 1) {
-    const srcStart = ((rect.y + row) * bufferWidth + rect.x) * 4
-    const srcEnd = srcStart + rect.width * 4
-    snapshot.set(buffer.subarray(srcStart, srcEnd), row * rect.width * 4)
-  }
-  return snapshot
+export const createFrequencyAnalyzerPaintState = (
+  node: ResolvedFrequencyAnalyzerNode,
+  clip: Rect,
+): FrequencyAnalyzerPaintState | null => {
+  const rect = intersectRect(node.contentBox, clip)
+  if (!rect) return null
+
+  const magnitudes = new Float64Array(computeFrequencyAnalyzerBinCount(node.contentBox.width, node.binWidth, node.gap))
+  updateAnalyzerMagnitudes(node, magnitudes)
+  return { node, rect, magnitudes }
 }
 
-export const restoreBufferRect = (
-  buffer: Uint8Array,
-  bufferWidth: number,
-  rect: Rect,
-  snapshot: Uint8Array,
-): void => {
-  for (let row = 0; row < rect.height; row += 1) {
-    const destStart = ((rect.y + row) * bufferWidth + rect.x) * 4
-    buffer.set(snapshot.subarray(row * rect.width * 4, (row + 1) * rect.width * 4), destStart)
-  }
-}
-
-export const renderFrequencyAnalyzer = (
+const renderFrequencyAnalyzer = (
   buffer: Uint8Array,
   width: number,
   node: ResolvedFrequencyAnalyzerNode,
@@ -255,11 +240,21 @@ const drawTextLayout = (
   clipRect: Rect | null,
   scrollOffset = 0,
 ): void => {
+  const glyphWidth = font.cellWidth * pixelScale
+  const glyphHeight = font.cellHeight * pixelScale
   layout.lines.forEach((line, lineIndex) => {
+    const lineY = origin.y + lineIndex * layout.lineAdvance
+    if (clipRect && (lineY + glyphHeight <= clipRect.y || lineY >= clipRect.y + clipRect.height)) return
+
     const lineWidth = line.width * layout.advanceWidth
     const lineX = alignTextOriginX(origin, lineWidth, textAlign) - scrollOffset
-    const lineY = origin.y + lineIndex * layout.lineAdvance
-    for (let characterIndex = 0; characterIndex < line.text.length; characterIndex += 1) {
+    const first = clipRect
+      ? Math.max(0, Math.floor((clipRect.x - lineX - glyphWidth) / layout.advanceWidth) + 1)
+      : 0
+    const end = clipRect
+      ? Math.min(line.text.length, Math.ceil((clipRect.x + clipRect.width - lineX) / layout.advanceWidth))
+      : line.text.length
+    for (let characterIndex = first; characterIndex < end; characterIndex += 1) {
       const glyph = line.text[characterIndex] ?? ' '
       if (glyph === ' ') continue
       drawGlyph(
@@ -309,8 +304,16 @@ const drawRichTextLayout = (
       }
       let cursorX = lineX + fragment.x
       const glyphTop = lineTop + line.ascent - fragment.ascent
+      const glyphWidth = fragment.font.cellWidth * fragment.pixelScale
+      const glyphHeight = fragment.font.cellHeight * fragment.pixelScale
+      if (clipRect && (
+        glyphTop + glyphHeight <= clipRect.y || glyphTop >= clipRect.y + clipRect.height
+        || cursorX >= clipRect.x + clipRect.width || cursorX + fragment.width + glyphWidth <= clipRect.x
+      )) continue
+
       for (const glyph of fragment.text) {
-        if (glyph !== ' ') {
+        if (clipRect && cursorX >= clipRect.x + clipRect.width) break
+        if (glyph !== ' ' && (!clipRect || cursorX + glyphWidth > clipRect.x)) {
           drawGlyph(
             buffer,
             width,
@@ -352,59 +355,39 @@ const renderCaret = (
   drawGlyph(buffer, width, height, field.font, field.pixelScale, blockCode, caretX, caretY, field.caretColor, clipRect)
 }
 
-export const renderNode = (
+export const renderPaintEntry = (
   buffer: Uint8Array,
   width: number,
   height: number,
-  node: ResolvedNode,
+  entry: BitmapUiPaintEntry,
   fields: Map<string, InternalFieldState>,
   focusedFieldId: string | null,
   caretVisible: boolean,
-  parentClip: Rect | null,
-  frequencyAnalyzerStates: Map<string, FrequencyAnalyzerPaintState> | null,
+  damage: Rect | undefined,
+  frequencyAnalyzerStates: ReadonlyMap<ResolvedFrequencyAnalyzerNode, FrequencyAnalyzerPaintState>,
 ): void => {
-  const clipRect = node.clip ? intersectRect(parentClip ?? node.box, node.contentBox) : parentClip
+  const { node } = entry
+  const parentClip = damage ? intersectRect(entry.parentClip, damage) : entry.parentClip
+  if (!parentClip) return
   fillRect(buffer, width, height, node.box, node.backgroundColor, parentClip)
   strokeRect(buffer, width, height, node.box, node.borderWidth, node.borderColor, parentClip)
-  if (node.clip && !clipRect) return
+
+  const clipRect = entry.contentClip === entry.parentClip
+    ? parentClip
+    : entry.contentClip && (damage ? intersectRect(entry.contentClip, damage) : entry.contentClip)
+  if (!clipRect) return
 
   if (node.kind === 'view') {
     if (node.gradient) {
       fillGradientRect(buffer, width, height, node.contentBox, node.gradient, parentClip)
     }
-    [...node.children]
-      .sort((left, right) => {
-        if (left.zIndex !== right.zIndex) return left.zIndex - right.zIndex
-        return left.nodeId.localeCompare(right.nodeId)
-      })
-      .forEach((child) => renderNode(buffer, width, height, child, fields, focusedFieldId, caretVisible, clipRect, frequencyAnalyzerStates))
-    return
-  }
-
-  if (node.kind === 'table') {
-    [...node.children]
-      .sort((left, right) => {
-        if (left.zIndex !== right.zIndex) return left.zIndex - right.zIndex
-        return left.nodeId.localeCompare(right.nodeId)
-      })
-      .forEach((child) => renderNode(buffer, width, height, child, fields, focusedFieldId, caretVisible, clipRect, frequencyAnalyzerStates))
     return
   }
 
   if (node.kind === 'frequencyAnalyzer') {
-    const analyzerClipRect = intersectRect(node.contentBox, clipRect ?? node.contentBox)
-    if (!analyzerClipRect) return
-    const magnitudes = new Float64Array(computeFrequencyAnalyzerBinCount(node.contentBox.width, node.binWidth, node.gap))
-    updateAnalyzerMagnitudes(node, magnitudes)
-    if (frequencyAnalyzerStates) {
-      frequencyAnalyzerStates.set(node.nodeId, {
-        node,
-        rect: analyzerClipRect,
-        basePixels: captureBufferRect(buffer, width, analyzerClipRect),
-        magnitudes,
-      })
-    }
-    renderFrequencyAnalyzer(buffer, width, node, analyzerClipRect, magnitudes)
+    const state = frequencyAnalyzerStates.get(node)
+    const target = state && intersectRect(state.rect, clipRect)
+    if (state && target) renderFrequencyAnalyzer(buffer, width, node, target, state.magnitudes)
     return
   }
 

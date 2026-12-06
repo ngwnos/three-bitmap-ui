@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import type { GradientDef } from './gradient'
-import { clamp, insetRect } from './element-geometry'
+import { clamp, insetRect, intersectRect } from './element-geometry'
 import {
   collectRichTextPlainText,
   createRichTextLayout,
@@ -54,6 +54,7 @@ type ResolvedBaseNode = {
   readonly clip: boolean
   readonly interactionId: string | null
   readonly interactionRole: string | null
+  readonly interactionBox?: Rect
 }
 
 type ResolvedViewNode = ResolvedBaseNode & {
@@ -173,33 +174,45 @@ export type ResolvedNode =
   | ResolvedTableNode
   | ResolvedFrequencyAnalyzerNode
 
-export type FieldHit = {
-  readonly fieldId: string
-  readonly fieldType: BitmapUiFieldType
-  readonly box: Rect
-  readonly contentBox: Rect
-  readonly textAlign: BitmapUiTextAlign
-  readonly valueLayout: TextLayout
-  readonly zIndex: number
-  readonly order: number
+type Measurement = { readonly width: number; readonly height: number }
+
+type CachedMeasurement = {
+  readonly availableWidth: number
+  readonly availableHeight: number
+  readonly style: ResolvedTextStyle
+  readonly size: Measurement
 }
 
-export type InteractionHit = {
-  readonly interactionId: string
-  readonly interactionRole: string | null
-  readonly box: Rect
-  readonly zIndex: number
-  readonly order: number
-}
-
-type MeasureContext = {
-  readonly defaultTextStyle: ResolvedTextStyle
+type LayoutContext = {
   readonly fields: Map<string, InternalFieldState>
   readonly palette: BitmapUiPalette
+  readonly fieldNodes: ResolvedFieldNode[]
+  readonly interactionRoles: Map<string, string | null>
+  readonly measurements: WeakMap<BitmapUiNode, CachedMeasurement[]>
+  readonly textLayouts: WeakMap<BitmapUiFontAtlas, Map<string, TextLayout>>
 }
 
-type LayoutHitState = {
-  order: number
+const getTextLayout = (
+  context: LayoutContext,
+  text: string,
+  wrap: boolean,
+  availableWidth: number,
+  font: BitmapUiFontAtlas,
+  pixelScale: number,
+  lineGap: number,
+): TextLayout => {
+  let layouts = context.textLayouts.get(font)
+  if (!layouts) {
+    layouts = new Map()
+    context.textLayouts.set(font, layouts)
+  }
+
+  const key = pixelScale + ':' + lineGap + ':' + (wrap ? availableWidth : 'nowrap') + ':' + text
+  const cached = layouts.get(key)
+  if (cached) return cached
+  const layout = createTextLayout(text, wrap, availableWidth, font, pixelScale, lineGap)
+  layouts.set(key, layout)
+  return layout
 }
 
 const resolveLength = (
@@ -362,8 +375,9 @@ const measureTableContent = (
   availableWidth: number,
   _availableHeight: number,
   inheritedTextStyle: ResolvedTextStyle,
-  palette: BitmapUiPalette,
+  context: LayoutContext,
 ): TableMeasurement => {
+  const { palette } = context
   const columnGap = Math.max(0, Math.round(node.columnGap ?? 1))
   const rowGap = Math.max(0, Math.round(node.rowGap ?? 1))
   const rows = node.headerRow ? [node.headerRow, ...node.rows] : [...node.rows]
@@ -375,7 +389,7 @@ const measureTableContent = (
       return createRichTextLayout(cell.runs, false, Number.POSITIVE_INFINITY, style).contentWidth
     }
     const text = cell?.text ?? ''
-    return createTextLayout(text, false, Number.POSITIVE_INFINITY, style.font, style.pixelScale, style.lineGap).contentWidth
+    return getTextLayout(context, text, false, Number.POSITIVE_INFINITY, style.font, style.pixelScale, style.lineGap).contentWidth
   }
 
   for (const column of node.columns) {
@@ -457,7 +471,8 @@ const measureTableContent = (
         } satisfies TableCellMeasurement
       }
       const text = cell?.text ?? ''
-      const textLayout = createTextLayout(
+      const textLayout = getTextLayout(
+        context,
         text,
         Boolean(cell?.wrap),
         cell?.wrap ? column.width : Number.POSITIVE_INFINITY,
@@ -538,9 +553,32 @@ const measureNode = (
   node: BitmapUiNode,
   availableWidth: number,
   availableHeight: number,
-  context: MeasureContext,
+  context: LayoutContext,
+  style: ResolvedTextStyle,
+): Measurement => {
+  const measurements = context.measurements.get(node)
+  const cached = measurements?.find((entry) =>
+    entry.availableWidth === availableWidth && entry.availableHeight === availableHeight
+    && entry.style.font === style.font && entry.style.pixelScale === style.pixelScale
+    && entry.style.lineGap === style.lineGap && entry.style.textAlign === style.textAlign
+    && entry.style.tone === style.tone && entry.style.color === style.color,
+  )
+  if (cached) return cached.size
+
+  const size = measureNodeContents(node, availableWidth, availableHeight, context, style)
+  const entry = { availableWidth, availableHeight, style, size }
+  if (measurements) measurements.push(entry)
+  else context.measurements.set(node, [entry])
+  return size
+}
+
+const measureNodeContents = (
+  node: BitmapUiNode,
+  availableWidth: number,
+  availableHeight: number,
+  context: LayoutContext,
   inheritedTextStyle: ResolvedTextStyle,
-): { width: number; height: number } => {
+): Measurement => {
   const borderWidth = getNodeBorderWidth(node)
   const padding = getNodePadding(node)
   const inset = borderWidth + padding
@@ -551,7 +589,8 @@ const measureNode = (
   switch (node.kind) {
     case 'text': {
       const textStyle = resolveRenderableTextStyle(node, nextInheritedTextStyle)
-      const textLayout = createTextLayout(
+      const textLayout = getTextLayout(
+        context,
         node.text,
         Boolean(node.wrap),
         node.wrap ? innerAvailableWidth : Number.POSITIVE_INFINITY,
@@ -583,7 +622,8 @@ const measureNode = (
       const field = context.fields.get(node.fieldId)
       const placeholder = field?.placeholder ?? ''
       const renderText = field && field.value.length > 0 ? field.value : placeholder
-      const textLayout = createTextLayout(
+      const textLayout = getTextLayout(
+        context,
         renderText,
         node.kind === 'textarea',
         node.kind === 'textarea' ? innerAvailableWidth : Number.POSITIVE_INFINITY,
@@ -634,7 +674,7 @@ const measureNode = (
         height: resolveLength(node.height, inset * 2, availableHeight, node.minHeight, node.maxHeight),
       }
     case 'table': {
-      const table = measureTableContent(node, innerAvailableWidth, innerAvailableHeight, nextInheritedTextStyle, context.palette)
+      const table = measureTableContent(node, innerAvailableWidth, innerAvailableHeight, nextInheritedTextStyle, context)
       return {
         width: resolveLength(node.width, table.contentWidth + inset * 2, availableWidth, node.minWidth, node.maxWidth),
         height: resolveLength(node.height, table.contentHeight + inset * 2, availableHeight, node.minHeight, node.maxHeight),
@@ -797,14 +837,10 @@ const resolveFieldBorder = (node: BitmapUiNode, palette: BitmapUiPalette): RgbaB
 const layoutNode = (
   node: BitmapUiNode,
   box: Rect,
-  context: MeasureContext,
-  palette: BitmapUiPalette,
-  fieldHits: FieldHit[],
-  interactionHits: InteractionHit[],
-  fieldOrder: string[],
-  hitState: LayoutHitState,
+  context: LayoutContext,
   inheritedTextStyle: ResolvedTextStyle,
 ): ResolvedNode => {
+  const { palette } = context
   const borderWidth = getNodeBorderWidth(node)
   const padding = getNodePadding(node)
   const contentBox = insetRect(box, borderWidth + padding)
@@ -813,18 +849,24 @@ const layoutNode = (
   const hasScroll = node.kind === 'view' && (typeof node.scrollX === 'number' || typeof node.scrollY === 'number')
   const clip = Boolean(node.clip || hasScroll || node.kind === 'input' || node.kind === 'textarea')
   const nextInheritedTextStyle = resolveInheritedTextStyle(inheritedTextStyle, node.textStyle)
-  const interactionId = node.interaction?.id?.trim() ? node.interaction.id.trim() : null
-  const interactionRole = node.interaction?.role?.trim() ? node.interaction.role.trim() : null
-  if (interactionId) {
-    interactionHits.push({
-      interactionId,
-      interactionRole,
-      box: node.interaction?.bounds === 'content' ? contentBox : box,
-      zIndex: Math.round(node.zIndex ?? 0),
-      order: hitState.order,
-    })
+  const interactionId = node.interaction?.id?.trim() || null
+  const interactionRole = node.interaction?.role?.trim() || null
+  if (interactionId && !context.interactionRoles.has(interactionId)) {
+    context.interactionRoles.set(interactionId, interactionRole)
   }
-  hitState.order += 1
+  const base = {
+    nodeId: node.id,
+    zIndex: Math.round(node.zIndex ?? 0),
+    box,
+    contentBox,
+    backgroundColor,
+    borderColor,
+    borderWidth,
+    clip,
+    interactionId,
+    interactionRole,
+    interactionBox: interactionId ? (node.interaction?.bounds === 'content' ? contentBox : box) : undefined,
+  }
 
   if (node.kind === 'view') {
     const scrollX = Math.round(node.scrollX ?? 0)
@@ -894,11 +936,6 @@ const layoutNode = (
             height: measurement.height,
           },
           context,
-          palette,
-          fieldHits,
-          interactionHits,
-          fieldOrder,
-          hitState,
           nextInheritedTextStyle,
         )
       }
@@ -932,11 +969,6 @@ const layoutNode = (
         child,
         { x: childX, y: childY, width: childWidth, height: childHeight },
         context,
-        palette,
-        fieldHits,
-        interactionHits,
-        fieldOrder,
-        hitState,
         nextInheritedTextStyle,
       )
       cursor += allocatedMain + gap
@@ -945,16 +977,7 @@ const layoutNode = (
 
     return {
       kind: 'view',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       gradient: node.gradient ?? null,
       children,
     }
@@ -962,7 +985,8 @@ const layoutNode = (
 
   if (node.kind === 'text') {
     const textStyle = resolveRenderableTextStyle(node, nextInheritedTextStyle)
-    const textLayout = createTextLayout(
+    const textLayout = getTextLayout(
+      context,
       node.text,
       Boolean(node.wrap),
       node.wrap ? contentBox.width : Number.POSITIVE_INFINITY,
@@ -972,16 +996,7 @@ const layoutNode = (
     )
     return {
       kind: 'text',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       text: node.text,
       font: textStyle.font,
       pixelScale: textStyle.pixelScale,
@@ -1007,16 +1022,7 @@ const layoutNode = (
     )
     return {
       kind: 'richText',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       text: collectRichTextPlainText(node.runs),
       lineGap: textStyle.lineGap,
       textAlign: textStyle.textAlign,
@@ -1030,16 +1036,7 @@ const layoutNode = (
     const orientation = node.orientation ?? 'horizontal'
     return {
       kind: 'rule',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       orientation,
       thickness: Math.max(1, Math.round(node.thickness ?? 1)),
       ruleColor: node.color !== undefined && node.color !== null
@@ -1052,16 +1049,8 @@ const layoutNode = (
     const fallbackColor = colorLikeToLinearRgba(palette.accentText)
     return {
       kind: 'frequencyAnalyzer',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
+      ...base,
       clip: true,
-      interactionId,
-      interactionRole,
       spectrum: node.spectrum ?? null,
       getSpectrum: node.getSpectrum ?? null,
       binWidth: Math.max(1, Math.round(node.binWidth ?? 3)),
@@ -1077,19 +1066,10 @@ const layoutNode = (
   }
 
   if (node.kind === 'table') {
-    const tableMeasurement = measureTableContent(node, contentBox.width, contentBox.height, nextInheritedTextStyle, palette)
+    const tableMeasurement = measureTableContent(node, contentBox.width, contentBox.height, nextInheritedTextStyle, context)
     return {
       kind: 'table',
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       columns: tableMeasurement.columns,
       rowCount: tableMeasurement.rows.length,
       headerRowId: tableMeasurement.headerRowId,
@@ -1103,7 +1083,8 @@ const layoutNode = (
     const value = field?.value ?? ''
     const placeholder = field?.placeholder ?? ''
     const lineGap = textStyle.lineGap
-    const valueLayout = createTextLayout(
+    const valueLayout = getTextLayout(
+      context,
       value,
       node.kind === 'textarea',
       node.kind === 'textarea' ? contentBox.width : Number.POSITIVE_INFINITY,
@@ -1113,7 +1094,8 @@ const layoutNode = (
     )
     const showPlaceholder = value.length === 0 && placeholder.length > 0
     const renderLayout = showPlaceholder
-      ? createTextLayout(
+      ? getTextLayout(
+        context,
         placeholder,
         node.kind === 'textarea',
         node.kind === 'textarea' ? contentBox.width : Number.POSITIVE_INFINITY,
@@ -1130,29 +1112,9 @@ const layoutNode = (
     const caretColor = 'caretColor' in node && node.caretColor !== undefined && node.caretColor !== null
       ? colorLikeToLinearRgba(node.caretColor)
       : colorLikeToLinearRgba(palette.caret)
-    fieldHits.push({
-      fieldId: node.fieldId,
-      fieldType: node.kind,
-      box,
-      contentBox,
-      textAlign,
-      valueLayout,
-      zIndex: Math.round(node.zIndex ?? 0),
-      order: hitState.order,
-    })
-    fieldOrder.push(node.fieldId)
-    return {
+    const resolved: ResolvedFieldNode = {
       kind: node.kind,
-      nodeId: node.id,
-      zIndex: Math.round(node.zIndex ?? 0),
-      box,
-      contentBox,
-      backgroundColor,
-      borderColor,
-      borderWidth,
-      clip,
-      interactionId,
-      interactionRole,
+      ...base,
       fieldId: node.fieldId,
       fieldType: node.kind,
       font: textStyle.font,
@@ -1166,29 +1128,35 @@ const layoutNode = (
       renderLayout,
       showPlaceholder,
     }
+    context.fieldNodes.push(resolved)
+    return resolved
   }
 
   return {
     kind: 'spacer',
-    nodeId: node.id,
-    zIndex: Math.round(node.zIndex ?? 0),
-    box,
-    contentBox,
-    backgroundColor,
-    borderColor,
-    borderWidth,
-    clip,
-    interactionId,
-    interactionRole,
+    ...base,
   }
 }
 
+export type BitmapUiPaintEntry = {
+  readonly node: ResolvedNode
+  readonly parentClip: Rect
+  readonly contentClip: Rect | null
+}
+
+export type BitmapUiHitRegion = {
+  readonly field: ResolvedFieldNode | null
+  readonly fieldBox: Rect | null
+  readonly interactionId: string | null
+  readonly interactionBox: Rect | null
+}
 
 export type BitmapUiDocumentLayout = {
   readonly root: ResolvedNode
-  readonly fieldHits: readonly FieldHit[]
-  readonly interactionHits: readonly InteractionHit[]
-  readonly fieldOrder: readonly string[]
+  readonly fieldNodes: readonly ResolvedFieldNode[]
+  readonly interactionRoles: ReadonlyMap<string, string | null>
+  readonly paintEntries: readonly BitmapUiPaintEntry[]
+  readonly hitRegions: readonly BitmapUiHitRegion[]
 }
 
 export const layoutBitmapUiDocument = (
@@ -1198,10 +1166,35 @@ export const layoutBitmapUiDocument = (
   palette: BitmapUiPalette,
   fields: Map<string, InternalFieldState>,
 ): BitmapUiDocumentLayout => {
-  const fieldHits: FieldHit[] = []
-  const interactionHits: InteractionHit[] = []
-  const fieldOrder: string[] = []
-  const root = layoutNode(document.root, bounds, { defaultTextStyle, fields, palette }, palette,
-    fieldHits, interactionHits, fieldOrder, { order: 0 }, defaultTextStyle)
-  return { root, fieldHits, interactionHits, fieldOrder }
+  const context: LayoutContext = {
+    fields,
+    palette,
+    fieldNodes: [],
+    interactionRoles: new Map(),
+    measurements: new WeakMap(),
+    textLayouts: new WeakMap(),
+  }
+  const root = layoutNode(document.root, bounds, context, defaultTextStyle)
+  const paintEntries: BitmapUiPaintEntry[] = []
+  // Both lists use the same back-to-front order, with hits tested in reverse.
+  const hitRegions: BitmapUiHitRegion[] = []
+  const visit = (node: ResolvedNode, parentClip: Rect): void => {
+    const contentClip = node.clip ? intersectRect(parentClip, node.contentBox) : parentClip
+    paintEntries.push({ node, parentClip, contentClip })
+
+    const field = node.kind === 'input' || node.kind === 'textarea' ? node : null
+    const fieldBox = field && intersectRect(parentClip, field.box)
+    const interactionBox = node.interactionBox ? intersectRect(parentClip, node.interactionBox) : null
+    if (fieldBox || interactionBox) {
+      hitRegions.push({ field, fieldBox, interactionId: node.interactionId, interactionBox })
+    }
+
+    if (!contentClip || (node.kind !== 'view' && node.kind !== 'table')) return
+    const children = node.children.length > 1
+      ? [...node.children].sort((a, b) => a.zIndex - b.zIndex || a.nodeId.localeCompare(b.nodeId))
+      : node.children
+    for (const child of children) visit(child, contentClip)
+  }
+  visit(root, bounds)
+  return { root, fieldNodes: context.fieldNodes, interactionRoles: context.interactionRoles, paintEntries, hitRegions }
 }

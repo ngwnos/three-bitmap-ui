@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { Fn, float, mix as tslMix, screenUV, texture, uniform, uv, vec2, vec4 } from 'three/tsl'
 import { MeshBasicNodeMaterial, type WebGPURenderer } from 'three/webgpu'
 import { BitmapUiElementImpl, type BitmapUiElement, type BitmapUiElementSettings } from './element'
-import { createBitmapUiScreenPresenter } from './screen-presenter'
+import { createBitmapUiScreenPresenter, needsDepthClear } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
   BitmapUiKeyInput,
@@ -632,7 +632,7 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
 
       renderer.setRenderTarget(this.gpuTarget)
       renderer.autoClear = false
-      renderer.clearDepth()
+      if (this.gpuTarget.depthTexture || needsDepthClear(this.gpuScene)) renderer.clearDepth()
       renderer.render(this.gpuScene, this.gpuCamera)
     } finally {
       renderer.autoClear = prevAutoClear

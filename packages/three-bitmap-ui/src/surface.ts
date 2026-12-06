@@ -6,7 +6,7 @@ const writeFloat = (node: FloatNode, value: number): void => {
   ;(node as unknown as { value: number }).value = value
 }
 import { BitmapUiElementImpl, type BitmapUiElementUpdate } from './element'
-import { createBitmapUiScreenPresenter } from './screen-presenter'
+import { createBitmapUiScreenPresenter, needsDepthClear } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
   BitmapUiDocument,
@@ -291,7 +291,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
       renderer.autoClear = true
       renderer.render(this.bgScene, this.bgCamera)
       renderer.autoClear = false
-      renderer.clearDepth()
+      if (this.gpuTarget.depthTexture || needsDepthClear(this.gpuScene)) renderer.clearDepth()
       renderer.render(this.gpuScene, this.gpuCamera)
     } finally {
       renderer.autoClear = prevAutoClear

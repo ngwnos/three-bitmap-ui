@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { Mesh, MeshBasicMaterial, PlaneGeometry } from 'three'
 
 import { Button, FrequencyAnalyzer, SegmentedControl, Stepper } from './component'
 import { createBitmapUiAtlas } from './atlas'
@@ -10,6 +11,7 @@ import type {
   BitmapUiDebugRichTextNode,
   BitmapUiDocument,
   BitmapUiFontAtlas,
+  BitmapUiNode,
   BitmapUiPalette,
   BitmapUiTableNode,
   BitmapUiViewNode,
@@ -131,11 +133,12 @@ describe('bitmap ui engine', () => {
   it('stops running blur passes after removing the final backdrop element', () => {
     const atlas = createBitmapUiAtlas()
     const draws: unknown[] = []
+    let depthClears = 0
     const renderer = {
       autoClear: true,
       getRenderTarget: () => null,
       setRenderTarget() {},
-      clearDepth() {},
+      clearDepth() { depthClears += 1 },
       render(scene: unknown) { draws.push(scene) },
     } as never
     const drawCount = () => {
@@ -162,6 +165,18 @@ describe('bitmap ui engine', () => {
       expect(drawCount()).toBe(2)
       add('third')
       expect(drawCount()).toBe(4)
+      expect(depthClears).toBe(0)
+
+      const custom = new Mesh(new PlaneGeometry(), new MeshBasicMaterial())
+      atlas.gpuScene.add(custom)
+      try {
+        expect(drawCount()).toBe(4)
+        expect(depthClears).toBe(1)
+      } finally {
+        atlas.gpuScene.remove(custom)
+        custom.geometry.dispose()
+        custom.material.dispose()
+      }
     } finally {
       atlas.dispose()
     }
@@ -218,6 +233,39 @@ describe('bitmap ui engine', () => {
       element.setCaretVisible(false)
       expect(element.exportSnapshot().rgba).toEqual(initial)
       assertMatchesFullPaint()
+    } finally {
+      element.dispose()
+    }
+  })
+
+  it('hits the last painted interaction and ignores content outside ancestor clips', () => {
+    const button = (id: string, x: number, y: number, color: BitmapUiPalette['normalText']): BitmapUiNode => ({
+      id, kind: 'view', direction: 'column', position: 'absolute', x, y, width: 20, height: 12,
+      backgroundColor: color, interaction: { id }, children: [],
+    })
+    const red = { r: 1, g: 0, b: 0 }
+    const green = { r: 0, g: 1, b: 0 }
+    const element = createBitmapUiElement({
+      id: 'hits', font: TALL_FONT, palette: TEST_PALETTE, logicalWidth: 64, logicalHeight: 64,
+      document: {
+        root: {
+          kind: 'view', id: 'root', direction: 'column', children: [
+            button('z-front', 0, 0, green),
+            button('a-back', 0, 0, red),
+            {
+              kind: 'view', id: 'scroller', direction: 'column', position: 'absolute', x: 0, y: 20,
+              width: 32, height: 10, clip: true, children: [button('clipped', 4, 5, red)],
+            },
+          ],
+        },
+      },
+    })
+    try {
+      expect(getPixel(element.exportSnapshot(), 6, 5)).toMatchObject({ r: 0, g: 255 })
+      expect(element.handlePointerDown({ x: 6, y: 5 }).pressedInteractionId).toBe('z-front')
+      expect(element.handlePointerDown({ x: 6, y: 28 }).pressedInteractionId).toBe('clipped')
+      expect(element.handlePointerUp({ x: 6, y: 32 }).clickedInteractionId).toBeNull()
+      expect(element.handlePointerDown({ x: 6, y: 32 }).consumed).toBe(false)
     } finally {
       element.dispose()
     }
@@ -792,6 +840,39 @@ describe('bitmap ui engine', () => {
       expect(getPixel(after, 0, 1).a).toBe(255)
       expect(getPixel(after, 0, 1).r).toBeGreaterThan(0)
       expect(getPixel(after, 3, 7)).toMatchObject({ r: 0, g: 0, b: 0, a: 255 })
+    } finally {
+      element.dispose()
+    }
+  })
+
+  it('keeps higher layers above a changing analyzer and skips idle blue-noise uploads', () => {
+    const spectrum = new Float32Array([0.1, 0.1, 0.1])
+    const document: BitmapUiDocument = {
+      root: {
+        kind: 'view', id: 'root', direction: 'column', children: [
+          FrequencyAnalyzer({ id: 'analyzer', width: 18, height: 16, spectrum, binWidth: 4, gap: 1, dither: 'bluenoise' }),
+          {
+            kind: 'view', id: 'overlay', direction: 'column', zIndex: 1, position: 'absolute', x: 3, y: 4,
+            width: 6, height: 5, backgroundColor: { r: 1, g: 0, b: 0 }, children: [],
+          },
+        ],
+      },
+    }
+    const element = createBitmapUiElement({
+      id: 'layered-analyzer', font: TALL_FONT, palette: TEST_PALETTE, document, logicalWidth: 24, logicalHeight: 20,
+    })
+    try {
+      const before = element.exportSnapshot().rgba
+      const version = element.texture.version
+      element.rebuildDynamic()
+      expect(element.texture.version).toBe(version)
+      spectrum.fill(1)
+      element.rebuildDynamic()
+      const changed = element.exportSnapshot()
+      expect(changed.rgba).not.toEqual(before)
+      expect(getPixel(changed, 6, 5)).toEqual({ r: 255, g: 0, b: 0, a: 255 })
+      element.setDocument(document)
+      expect(element.exportSnapshot().rgba).toEqual(changed.rgba)
     } finally {
       element.dispose()
     }

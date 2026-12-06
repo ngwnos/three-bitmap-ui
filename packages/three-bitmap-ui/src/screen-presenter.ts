@@ -2,6 +2,15 @@ import { Mesh, OrthographicCamera, PlaneGeometry, Scene, type Texture } from 'th
 import { texture } from 'three/tsl'
 import { MeshBasicNodeMaterial, type WebGPURenderer } from 'three/webgpu'
 
+export const needsDepthClear = (scene: Scene): boolean => {
+  if (scene.overrideMaterial || scene.background) return true
+  return scene.children.some((child) => {
+    const mesh = child as Mesh
+    return !mesh.isMesh || mesh.children.length > 0 || Array.isArray(mesh.material)
+      || mesh.material.depthTest || mesh.material.depthWrite
+  })
+}
+
 export const createBitmapUiScreenPresenter = (source: Texture) => {
   const material = new MeshBasicNodeMaterial()
   material.colorNode = texture(source)
