@@ -17,6 +17,18 @@ export const intersectRect = (a: Rect, b: Rect): Rect | null => {
   return { x, y, width, height }
 }
 
+export const unionRect = (a: Rect | null, b: Rect): Rect => {
+  if (!a) return b
+  const x = Math.min(a.x, b.x)
+  const y = Math.min(a.y, b.y)
+  return {
+    x,
+    y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
+  }
+}
+
 export const insetRect = (rect: Rect, amount: number): Rect => {
   const nextAmount = Math.max(0, amount)
   const width = Math.max(0, rect.width - nextAmount * 2)

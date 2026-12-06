@@ -3,6 +3,7 @@ import { describe, expect, it } from 'bun:test'
 import { Button, FrequencyAnalyzer, SegmentedControl, Stepper } from './component'
 import { createBitmapUiAtlas } from './atlas'
 import { createBitmapUiElement } from './element'
+import { BitmapUiTextureUpload, createBitmapDataTexture } from './element-texture'
 import { createBitmapUiSurface } from './surface'
 import { createRichTextLayout, type ResolvedTextStyle } from './text-layout'
 import type {
@@ -793,6 +794,43 @@ describe('bitmap ui engine', () => {
       expect(getPixel(after, 3, 7)).toMatchObject({ r: 0, g: 0, b: 0, a: 255 })
     } finally {
       element.dispose()
+    }
+  })
+
+  it('uploads combined paint damage and falls back after texture reallocation', () => {
+    const texture = createBitmapDataTexture(new Uint8Array(320 * 240 * 4).fill(174), 320, 240, 'damage-test')
+    const upload = new BitmapUiTextureUpload(texture)
+    const fullUploads: string[] = []
+    const patches: object[] = []
+    const renderer = {
+      initialized: true,
+      backend: { isWebGPUBackend: true },
+      initTexture: (value: typeof texture) => fullUploads.push(value.name),
+      copyTextureToTexture: (source: typeof texture, destination: typeof texture, _region: unknown, origin: { x: number; y: number }) => {
+        const { width, height, data } = source.image
+        patches.push({ x: origin.x, y: origin.y, width, height, firstByte: (data as Uint8Array)[0], dataReady: destination.source.dataReady })
+      },
+    } as never
+
+    try {
+      upload.sync(renderer)
+      upload.invalidate({ x: 10, y: 15, width: 5, height: 10 })
+      upload.invalidate({ x: 16, y: 20, width: 5, height: 7 })
+      upload.sync(renderer)
+      upload.sync(renderer)
+
+      expect(fullUploads).toEqual(['damage-test'])
+      expect(patches).toEqual([{ x: 10, y: 15, width: 11, height: 12, firstByte: 174, dataReady: false }])
+      expect(texture.source.dataReady).toBe(true)
+
+      texture.dispose()
+      upload.invalidate({ x: 10, y: 15, width: 5, height: 10 })
+      upload.sync(renderer)
+      expect(fullUploads).toEqual(['damage-test', 'damage-test'])
+      expect(patches).toHaveLength(1)
+    } finally {
+      upload.dispose()
+      texture.dispose()
     }
   })
 })

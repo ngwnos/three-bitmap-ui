@@ -13,8 +13,7 @@ import type { BitmapUiFontAtlas, BitmapUiTextAlign } from './types'
 
 export type FrequencyAnalyzerPaintState = {
   readonly node: ResolvedFrequencyAnalyzerNode
-  readonly clipRect: Rect | null
-  readonly baseRect: Rect | null
+  readonly rect: Rect
   readonly basePixels: Uint8Array
   readonly magnitudes: Float64Array
 }
@@ -43,9 +42,8 @@ export const updateAnalyzerMagnitudes = (node: ResolvedFrequencyAnalyzerNode, ma
 const captureBufferRect = (
   buffer: Uint8Array,
   bufferWidth: number,
-  rect: Rect | null,
+  rect: Rect,
 ): Uint8Array => {
-  if (!rect || rect.width <= 0 || rect.height <= 0) return new Uint8Array(0)
   const snapshot = new Uint8Array(rect.width * rect.height * 4)
   for (let row = 0; row < rect.height; row += 1) {
     const srcStart = ((rect.y + row) * bufferWidth + rect.x) * 4
@@ -58,10 +56,9 @@ const captureBufferRect = (
 export const restoreBufferRect = (
   buffer: Uint8Array,
   bufferWidth: number,
-  rect: Rect | null,
+  rect: Rect,
   snapshot: Uint8Array,
 ): void => {
-  if (!rect || rect.width <= 0 || rect.height <= 0 || snapshot.length === 0) return
   for (let row = 0; row < rect.height; row += 1) {
     const destStart = ((rect.y + row) * bufferWidth + rect.x) * 4
     buffer.set(snapshot.subarray(row * rect.width * 4, (row + 1) * rect.width * 4), destStart)
@@ -72,12 +69,9 @@ export const renderFrequencyAnalyzer = (
   buffer: Uint8Array,
   width: number,
   node: ResolvedFrequencyAnalyzerNode,
-  clipRect: Rect | null,
+  targetRect: Rect,
   magnitudes: Float64Array,
 ): void => {
-  const targetRect = intersectRect(node.contentBox, clipRect ?? node.contentBox)
-  if (!targetRect || targetRect.width <= 0 || targetRect.height <= 0) return
-
   const binWidth = Math.max(1, node.binWidth)
   const gap = Math.max(0, node.gap)
   const stride = binWidth + gap
@@ -399,17 +393,14 @@ export const renderNode = (
 
   if (node.kind === 'frequencyAnalyzer') {
     const analyzerClipRect = intersectRect(node.contentBox, clipRect ?? node.contentBox)
+    if (!analyzerClipRect) return
     const magnitudes = new Float64Array(computeFrequencyAnalyzerBinCount(node.contentBox.width, node.binWidth, node.gap))
     updateAnalyzerMagnitudes(node, magnitudes)
-    const baseRect = analyzerClipRect
-      ? { x: analyzerClipRect.x, y: analyzerClipRect.y, width: analyzerClipRect.width, height: analyzerClipRect.height }
-      : null
     if (frequencyAnalyzerStates) {
       frequencyAnalyzerStates.set(node.nodeId, {
         node,
-        clipRect: analyzerClipRect,
-        baseRect,
-        basePixels: captureBufferRect(buffer, width, baseRect),
+        rect: analyzerClipRect,
+        basePixels: captureBufferRect(buffer, width, analyzerClipRect),
         magnitudes,
       })
     }

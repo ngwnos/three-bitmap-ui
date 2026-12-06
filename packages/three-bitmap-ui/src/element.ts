@@ -1,6 +1,8 @@
-import * as THREE from 'three'
+import type * as THREE from 'three'
+import type { WebGPURenderer } from 'three/webgpu'
 import { cloneColor, cloneFieldState, cloneFont, cloneResolvedNode } from './element-debug'
-import { clamp, intersectRect, rectContains } from './element-geometry'
+import { clamp, intersectRect, rectContains, unionRect } from './element-geometry'
+import { BitmapUiTextureUpload, createBitmapDataTexture } from './element-texture'
 import {
   layoutBitmapUiDocument,
   resolveDocumentBackgroundColor,
@@ -104,25 +106,10 @@ const selectTopHit = <THit extends { readonly box: Rect; readonly zIndex: number
   return match
 }
 
-// Bitmap pixel buffer: row 0 = top of image, Y-down. See COORDINATES.md.
-const createDataTexture = (data: Uint8Array, width: number, height: number, name: string): THREE.DataTexture => {
-  const textureRef = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType)
-  textureRef.name = name
-  textureRef.magFilter = THREE.NearestFilter
-  textureRef.minFilter = THREE.NearestFilter
-  textureRef.wrapS = THREE.ClampToEdgeWrapping
-  textureRef.wrapT = THREE.ClampToEdgeWrapping
-  textureRef.generateMipmaps = false
-  textureRef.needsUpdate = true
-  textureRef.unpackAlignment = 1
-  textureRef.flipY = false
-  textureRef.colorSpace = THREE.NoColorSpace
-  return textureRef
-}
-
-class BitmapUiElementImpl implements BitmapUiElement {
+export class BitmapUiElementImpl implements BitmapUiElement {
   readonly id: string
   readonly texture: THREE.DataTexture
+  private readonly textureUpload: BitmapUiTextureUpload
 
   private textureWidth: number
   private textureHeight: number
@@ -162,7 +149,8 @@ class BitmapUiElementImpl implements BitmapUiElement {
     this.textureWidth = this.logicalWidth
     this.textureHeight = this.logicalHeight
     this.pixelBuffer = new Uint8Array(this.textureWidth * this.textureHeight * 4)
-    this.texture = createDataTexture(this.pixelBuffer, this.textureWidth, this.textureHeight, `BitmapUiElement:${this.id}`)
+    this.texture = createBitmapDataTexture(this.pixelBuffer, this.textureWidth, this.textureHeight, `BitmapUiElement:${this.id}`)
+    this.textureUpload = new BitmapUiTextureUpload(this.texture)
 
     this.syncFieldsFromDocument()
     this.rebuild()
@@ -284,26 +272,14 @@ class BitmapUiElementImpl implements BitmapUiElement {
       damage ? null : this.frequencyAnalyzerStates,
     )
     if (!damage) this.paintDynamicRegions()
-    this.texture.needsUpdate = true
+    this.textureUpload.invalidate(damage ? region : undefined)
   }
 
   private repaintFields(...fieldIds: readonly (string | null)[]): void {
-    let damage: Rect | undefined
+    let damage: Rect | null = null
     for (const hit of this.fieldHits) {
       if (!fieldIds.includes(hit.fieldId)) continue
-      const box = hit.contentBox
-      if (!damage) {
-        damage = box
-        continue
-      }
-      const x = Math.min(damage.x, box.x)
-      const y = Math.min(damage.y, box.y)
-      damage = {
-        x,
-        y,
-        width: Math.max(damage.x + damage.width, box.x + box.width) - x,
-        height: Math.max(damage.y + damage.height, box.y + box.height) - y,
-      }
+      damage = unionRect(damage, hit.contentBox)
     }
     if (!damage) return
     // Dynamic painters need their full backing pixels when the caret changes.
@@ -829,12 +805,18 @@ class BitmapUiElementImpl implements BitmapUiElement {
       changed ||= spectrumChanged || state.node.dither === 'bluenoise'
     }
     if (!changed) return
+    let damage: Rect | null = null
     for (const state of this.frequencyAnalyzerStates.values()) {
-      restoreBufferRect(this.pixelBuffer, this.textureWidth, state.baseRect, state.basePixels)
-      renderFrequencyAnalyzer(this.pixelBuffer, this.textureWidth, state.node, state.clipRect, state.magnitudes)
+      restoreBufferRect(this.pixelBuffer, this.textureWidth, state.rect, state.basePixels)
+      renderFrequencyAnalyzer(this.pixelBuffer, this.textureWidth, state.node, state.rect, state.magnitudes)
+      damage = unionRect(damage, state.rect)
     }
     this.paintDynamicRegions()
-    this.texture.needsUpdate = true
+    this.textureUpload.invalidate(this.resolvedDynamicRects.size > 0 ? undefined : damage ?? undefined)
+  }
+
+  prepareTexture(renderer: WebGPURenderer): void {
+    if (!this.disposed) this.textureUpload.sync(renderer)
   }
 
   private resolveDynamicRects(root: ResolvedNode): void {
@@ -882,6 +864,7 @@ class BitmapUiElementImpl implements BitmapUiElement {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.textureUpload.dispose()
     this.texture.dispose()
   }
 }

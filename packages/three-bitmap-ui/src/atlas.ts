@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { Fn, float, mix as tslMix, screenUV, texture, uniform, uv, vec2, vec4 } from 'three/tsl'
 import { MeshBasicNodeMaterial, type WebGPURenderer } from 'three/webgpu'
-import { type BitmapUiElement, type BitmapUiElementSettings, createBitmapUiElement } from './element'
+import { BitmapUiElementImpl, type BitmapUiElement, type BitmapUiElementSettings } from './element'
 import { createBitmapUiScreenPresenter } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
@@ -97,7 +97,7 @@ export type BitmapUiAtlas = {
 
 type ElementEntry = {
   readonly id: string
-  readonly element: BitmapUiElement
+  readonly element: BitmapUiElementImpl
   readonly mesh: THREE.Mesh
   readonly material: MeshBasicNodeMaterial
   position: { x: number; y: number }
@@ -205,7 +205,7 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
       throw new Error(`BitmapUiAtlas: element '${id}' already exists`)
     }
 
-    const element = createBitmapUiElement(descriptor.settings)
+    const element = new BitmapUiElementImpl(descriptor.settings)
 
     // Each element gets its own plane mesh that samples its own DataTexture.
     const material = new MeshBasicNodeMaterial()
@@ -581,26 +581,29 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     // without autoClear to avoid needing setClearColor (Color4 API).
     const prev = renderer.getRenderTarget()
     const prevAutoClear = renderer.autoClear
-    renderer.setRenderTarget(tempRT)
-    renderer.autoClear = true
-    const clearScene = new THREE.Scene()
-    renderer.render(clearScene, this.gpuCamera)
-    renderer.autoClear = false
-    renderer.render(this.gpuScene, this.gpuCamera)
-    renderer.autoClear = prevAutoClear
-    renderer.setRenderTarget(prev)
-    const result = await this.readbackRT(renderer, tempRT)
-    tempRT.dispose()
-    return result
+    try {
+      try {
+        this.prepareElements(renderer)
+        renderer.setRenderTarget(tempRT)
+        renderer.autoClear = true
+        renderer.render(new THREE.Scene(), this.gpuCamera)
+        renderer.autoClear = false
+        renderer.render(this.gpuScene, this.gpuCamera)
+      } finally {
+        renderer.autoClear = prevAutoClear
+        renderer.setRenderTarget(prev)
+      }
+      return await this.readbackRT(renderer, tempRT)
+    } finally {
+      tempRT.dispose()
+    }
   }
 
   // ---------------------------------------------------------------------------
   // Rendering
   // ---------------------------------------------------------------------------
 
-  render(renderer: WebGPURenderer): void {
-    if (this.disposed) return
-
+  private prepareElements(renderer: WebGPURenderer): void {
     // Check for element texture resizes and update mesh transforms
     for (const entry of this.entries.values()) {
       const tw = entry.element.getTextureWidth()
@@ -611,7 +614,13 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
         entry.material.needsUpdate = true
         this.updateMeshTransform(entry)
       }
+      entry.element.prepareTexture(renderer)
     }
+  }
+
+  render(renderer: WebGPURenderer): void {
+    if (this.disposed) return
+    this.prepareElements(renderer)
 
     const prev = renderer.getRenderTarget()
     const prevAutoClear = renderer.autoClear

@@ -5,7 +5,7 @@ type FloatNode = ReturnType<typeof float>
 const writeFloat = (node: FloatNode, value: number): void => {
   ;(node as unknown as { value: number }).value = value
 }
-import { type BitmapUiElement, type BitmapUiElementUpdate, createBitmapUiElement } from './element'
+import { BitmapUiElementImpl, type BitmapUiElementUpdate } from './element'
 import { createBitmapUiScreenPresenter } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
@@ -69,7 +69,7 @@ type BitmapUiSurface = {
 
 class BitmapUiSurfaceImpl implements BitmapUiSurface {
   readonly contentTexture: THREE.DataTexture
-  private readonly element: BitmapUiElement
+  private readonly element: BitmapUiElementImpl
 
   private offsetX: number
   private offsetY: number
@@ -94,7 +94,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
   private screenPresenter: ReturnType<typeof createBitmapUiScreenPresenter> | null = null
 
   constructor(settings: BitmapUiSurfaceSettings) {
-    this.element = createBitmapUiElement({
+    this.element = new BitmapUiElementImpl({
       id: '_surface',
       font: settings.font,
       palette: settings.palette,
@@ -283,6 +283,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
 
   render(renderer: WebGPURenderer): void {
     if (this.disposed) return
+    this.element.prepareTexture(renderer)
     const prev = renderer.getRenderTarget()
     const prevAutoClear = renderer.autoClear
     try {
