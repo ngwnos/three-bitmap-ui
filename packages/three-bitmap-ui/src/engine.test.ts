@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 
 import { Button, FrequencyAnalyzer, SegmentedControl, Stepper } from './component'
+import { createBitmapUiAtlas } from './atlas'
 import { createBitmapUiElement } from './element'
 import { createBitmapUiSurface } from './surface'
 import { createRichTextLayout, type ResolvedTextStyle } from './text-layout'
@@ -126,6 +127,45 @@ const getPixel = (snapshot: { readonly width: number; readonly rgba: Uint8Array 
 }
 
 describe('bitmap ui engine', () => {
+  it('stops running blur passes after removing the final backdrop element', () => {
+    const atlas = createBitmapUiAtlas()
+    const draws: unknown[] = []
+    const renderer = {
+      autoClear: true,
+      getRenderTarget: () => null,
+      setRenderTarget() {},
+      clearDepth() {},
+      render(scene: unknown) { draws.push(scene) },
+    } as never
+    const drawCount = () => {
+      const before = draws.length
+      atlas.render(renderer)
+      return draws.length - before
+    }
+    const add = (id: string) => atlas.addElement({
+      position: { x: 0, y: 0 }, depth: 0, backdropBlur: 2,
+      settings: {
+        id, logicalWidth: 8, logicalHeight: 8, font: TALL_FONT, palette: TEST_PALETTE,
+        document: { root: { kind: 'view', id: 'root', direction: 'column', children: [] } },
+      },
+    })
+    try {
+      atlas.setCrtSize(32, 24)
+      expect(drawCount()).toBe(2)
+      add('first')
+      add('second')
+      expect(drawCount()).toBe(4)
+      atlas.removeElement('first')
+      expect(drawCount()).toBe(4)
+      atlas.removeElement('second')
+      expect(drawCount()).toBe(2)
+      add('third')
+      expect(drawCount()).toBe(4)
+    } finally {
+      atlas.dispose()
+    }
+  })
+
   it('applies size, font, and document changes in one texture update', () => {
     const document: BitmapUiDocument = { root: { kind: 'text', id: 'root', text: 'old' } }
     const element = createBitmapUiElement({
@@ -704,7 +744,7 @@ describe('bitmap ui engine', () => {
 
   it('repaints frequency analyzers through rebuildDynamic without a full document rebuild', () => {
     const spectrum = new Float32Array([0.25, 0.75, 0.4])
-    const surface = createSurface({
+    const document: BitmapUiDocument = {
       backgroundColor: { r: 0, g: 0, b: 0 },
       root: {
         kind: 'view',
@@ -729,23 +769,30 @@ describe('bitmap ui engine', () => {
           }),
         ],
       },
-    }, 11, 8)
+    }
+    const element = createBitmapUiElement({
+      id: 'analyzer', font: TALL_FONT, palette: TEST_PALETTE, document, logicalWidth: 11, logicalHeight: 8,
+    })
 
     try {
-      const before = surface.exportSnapshot()
+      const before = element.exportSnapshot()
       expect(getPixel(before, 0, 7).a).toBe(255)
       expect(getPixel(before, 3, 1)).toMatchObject({ r: 0, g: 0, b: 0, a: 255 })
 
+      const version = element.texture.version
+      element.rebuildDynamic()
+      expect(element.texture.version).toBe(version)
       spectrum[0] = 1
       spectrum[1] = 0
-      surface.rebuildDynamic()
+      element.rebuildDynamic()
+      expect(element.texture.version).toBe(version + 1)
 
-      const after = surface.exportSnapshot()
+      const after = element.exportSnapshot()
       expect(getPixel(after, 0, 1).a).toBe(255)
       expect(getPixel(after, 0, 1).r).toBeGreaterThan(0)
       expect(getPixel(after, 3, 7)).toMatchObject({ r: 0, g: 0, b: 0, a: 255 })
     } finally {
-      surface.dispose()
+      element.dispose()
     }
   })
 })

@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { Fn, float, mix as tslMix, screenUV, texture, uniform, uv, vec2, vec4 } from 'three/tsl'
 import { MeshBasicNodeMaterial, type WebGPURenderer } from 'three/webgpu'
 import { type BitmapUiElement, type BitmapUiElementSettings, createBitmapUiElement } from './element'
+import { createBitmapUiScreenPresenter } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
   BitmapUiKeyInput,
@@ -158,14 +159,12 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
   private blurVMaterial: MeshBasicNodeMaterial | null = null
   private blurScene: THREE.Scene | null = null
   private blurCamera: THREE.OrthographicCamera | null = null
-  private hasBackdropBlurElements = false
-  private blurStrength = 1
-  private blurStrengthUniform = uniform(1)
+  private backdropBlurCount = 0
+  private readonly blurStrengthUniform = uniform(1)
+  private readonly blurSizeUniform = uniform(new THREE.Vector2(320, 240))
   private blueNoiseTexture: THREE.Texture | null = null
 
-  private screenQuad: THREE.Mesh | null = null
-  private screenQuadScene: THREE.Scene | null = null
-  private screenQuadCamera: THREE.OrthographicCamera | null = null
+  private screenPresenter: ReturnType<typeof createBitmapUiScreenPresenter> | null = null
 
   constructor() {
     // Start with a 1×1 target — setCrtSize() expands it.
@@ -215,8 +214,8 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     const texSample = texture(element.texture, vec2(fragUv.x, float(1).sub(fragUv.y)) as never)
     const blurAmount = descriptor.backdropBlur ?? 0
     if (blurAmount > 0) {
-      this.hasBackdropBlurElements = true
-      this.blurStrength = blurAmount
+      this.backdropBlurCount += 1
+      this.setBlurStrength(blurAmount)
       const bgSample = texture(this.blurRT2.texture, vec2(screenUV.x, screenUV.y) as never)
       material.colorNode = tslMix(bgSample.rgb, texSample.rgb, texSample.a) as never
       material.opacityNode = float(1) as never
@@ -260,6 +259,11 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     entry.mesh.geometry.dispose()
     entry.material.dispose()
     this.entries.delete(elementId)
+    if (entry.backdropBlur > 0 && --this.backdropBlurCount === 0) {
+      this.disposeBlurMaterials()
+      this.blurRT1.dispose()
+      this.blurRT2.dispose()
+    }
     if (this.focusedElementId === elementId) this.focusedElementId = null
     if (this.hoveredElementId === elementId) this.hoveredElementId = null
     if (this.dragState?.elementId === elementId) this.dragState = null
@@ -353,6 +357,7 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     this.gpuTarget.setSize(rtW, rtH)
     this.blurRT1.setSize(rtW, rtH)
     this.blurRT2.setSize(rtW, rtH)
+    this.blurSizeUniform.value.set(crtW, crtH)
     this.gpuCamera.right = crtW
     this.gpuCamera.top = crtH
     this.gpuCamera.bottom = 0
@@ -610,44 +615,26 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
 
     const prev = renderer.getRenderTarget()
     const prevAutoClear = renderer.autoClear
-    // Pass 1: Perspective 3D background (clears RT)
-    renderer.setRenderTarget(this.gpuTarget)
-    renderer.autoClear = true
-    renderer.render(this.bgScene, this.bgCamera)
-    // Pass 1.5: Blur background for backdrop elements
-    if (this.hasBackdropBlurElements) {
-      this.renderBlurPasses(renderer)
-    }
+    try {
+      renderer.setRenderTarget(this.gpuTarget)
+      renderer.autoClear = true
+      renderer.render(this.bgScene, this.bgCamera)
+      if (this.backdropBlurCount > 0) this.renderBlurPasses(renderer)
 
-    // Pass 2: All element planes (composites on top, no clear)
-    renderer.setRenderTarget(this.gpuTarget)
-    renderer.autoClear = false
-    renderer.clearDepth()
-    renderer.render(this.gpuScene, this.gpuCamera)
-    renderer.autoClear = prevAutoClear
-    renderer.setRenderTarget(prev)
+      renderer.setRenderTarget(this.gpuTarget)
+      renderer.autoClear = false
+      renderer.clearDepth()
+      renderer.render(this.gpuScene, this.gpuCamera)
+    } finally {
+      renderer.autoClear = prevAutoClear
+      renderer.setRenderTarget(prev)
+    }
   }
 
   renderToScreen(renderer: WebGPURenderer): void {
     if (this.disposed) return
-    if (!this.screenQuad) {
-      const mat = new MeshBasicNodeMaterial()
-      mat.colorNode = texture(this.gpuTarget.texture) as never
-      mat.depthTest = false
-      mat.depthWrite = false
-      mat.needsUpdate = true
-      const geo = new THREE.PlaneGeometry(2, 2)
-      const uvAttr = geo.getAttribute('uv')
-      for (let i = 0; i < uvAttr.count; i++) {
-        uvAttr.setY(i, 1 - uvAttr.getY(i))
-      }
-      this.screenQuad = new THREE.Mesh(geo, mat)
-      this.screenQuadScene = new THREE.Scene()
-      this.screenQuadScene.add(this.screenQuad)
-      this.screenQuadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
-    }
-    renderer.setRenderTarget(null)
-    renderer.render(this.screenQuadScene!, this.screenQuadCamera!)
+    this.screenPresenter ??= createBitmapUiScreenPresenter(this.gpuTarget.texture)
+    this.screenPresenter.render(renderer)
   }
 
 
@@ -656,21 +643,20 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
   // ---------------------------------------------------------------------------
 
   loadBlueNoiseTexture(url: string): void {
-    if (this.blueNoiseTexture) return
+    if (this.disposed || this.blueNoiseTexture) return
     const loader = new THREE.TextureLoader()
-    loader.load(url, (tex) => {
-      tex.wrapS = THREE.RepeatWrapping
-      tex.wrapT = THREE.RepeatWrapping
-      tex.magFilter = THREE.NearestFilter
-      tex.minFilter = THREE.NearestFilter
-      tex.generateMipmaps = false
-      this.blueNoiseTexture = tex
-    })
+    const tex = loader.load(url)
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    tex.magFilter = THREE.NearestFilter
+    tex.minFilter = THREE.NearestFilter
+    tex.generateMipmaps = false
+    this.blueNoiseTexture = tex
+    this.disposeBlurMaterials()
   }
 
   setBlurStrength(strength: number): void {
-    this.blurStrength = Math.max(0, strength)
-    this.blurStrengthUniform.value = this.blurStrength
+    this.blurStrengthUniform.value = Math.max(0, strength)
   }
 
   setCursorVisible(visible: boolean): void {
@@ -742,10 +728,10 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     const bnTex = this.blueNoiseTexture
     const hBlur = Fn(() => {
       const coord = uv()
-      const w = float(this.crtLogicalWidth || 320)
+      const w = this.blurSizeUniform.x
       // Sample blue noise at pixel coords (tiling), remap to [-0.5, +0.5)
       const noise = bnTex
-        ? texture(bnTex, screenUV.mul(vec2(this.crtLogicalWidth || 320, this.crtLogicalHeight || 240).div(128))).r.sub(0.5)
+        ? texture(bnTex, screenUV.mul(this.blurSizeUniform.div(128))).r.sub(0.5)
         : float(0)
       const dither = noise.div(w)
       let acc: any = vec4(0, 0, 0, 0)
@@ -765,9 +751,9 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     const rt1Tex = this.blurRT1.texture
     const vBlur = Fn(() => {
       const coord = uv()
-      const h = float(this.crtLogicalHeight || 240)
+      const h = this.blurSizeUniform.y
       const noise = bnTex
-        ? texture(bnTex, screenUV.mul(vec2(this.crtLogicalWidth || 320, this.crtLogicalHeight || 240).div(128))).g.sub(0.5)
+        ? texture(bnTex, screenUV.mul(this.blurSizeUniform.div(128))).g.sub(0.5)
         : float(0)
       const dither = noise.div(h)
       let acc: any = vec4(0, 0, 0, 0)
@@ -799,12 +785,23 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     // H pass: gpuTarget -> blurRT1
     blurMesh.material = this.blurHMaterial
     renderer.setRenderTarget(this.blurRT1)
-    ;(renderer as any).render(this.blurScene, this.blurCamera)
+    renderer.render(this.blurScene, this.blurCamera)
 
     // V pass: blurRT1 -> blurRT2
     blurMesh.material = this.blurVMaterial
     renderer.setRenderTarget(this.blurRT2)
-    ;(renderer as any).render(this.blurScene, this.blurCamera)
+    renderer.render(this.blurScene, this.blurCamera)
+  }
+
+  private disposeBlurMaterials(): void {
+    const mesh = this.blurScene?.children[0] as THREE.Mesh | undefined
+    mesh?.geometry.dispose()
+    this.blurHMaterial?.dispose()
+    this.blurVMaterial?.dispose()
+    this.blurScene = null
+    this.blurCamera = null
+    this.blurHMaterial = null
+    this.blurVMaterial = null
   }
   private updateCursorTransform(): void {
     if (!this.cursorMesh || this.cursorWidth === 0 || this.cursorHeight === 0) return
@@ -835,8 +832,9 @@ class BitmapUiAtlasImpl implements BitmapUiAtlas {
     this.gpuTarget.dispose()
     this.blurRT1.dispose()
     this.blurRT2.dispose()
-    this.blurHMaterial?.dispose()
-    this.blurVMaterial?.dispose()
+    this.disposeBlurMaterials()
+    this.blueNoiseTexture?.dispose()
+    this.screenPresenter?.dispose()
     if (this.cursorMesh) {
       this.gpuScene.remove(this.cursorMesh)
       this.cursorMesh.geometry.dispose()

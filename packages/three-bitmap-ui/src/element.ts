@@ -195,6 +195,7 @@ type FrequencyAnalyzerPaintState = {
   readonly clipRect: Rect | null
   readonly baseRect: Rect | null
   readonly basePixels: Uint8Array
+  readonly magnitudes: Float64Array
 }
 
 type FieldHit = {
@@ -567,6 +568,20 @@ const computeFrequencyAnalyzerBinCount = (width: number, binWidth: number, gap: 
   return stride > 0 ? Math.max(0, Math.floor((Math.max(0, width) + clampedGap) / stride)) : 0
 }
 
+const updateAnalyzerMagnitudes = (node: ResolvedFrequencyAnalyzerNode, magnitudes: Float64Array): boolean => {
+  if (!magnitudes.length) return false
+  const spectrum = node.getSpectrum ? node.getSpectrum(magnitudes.length) : (node.spectrum ?? [])
+  let changed = false
+  for (let bin = 0; bin < magnitudes.length; bin += 1) {
+    const raw = Number(spectrum[bin] ?? 0)
+    const magnitude = Number.isNaN(raw) ? 0 : clamp(Math.max(node.minMagnitude, raw), 0, 1)
+    if (magnitude === magnitudes[bin]) continue
+    magnitudes[bin] = magnitude
+    changed = true
+  }
+  return changed
+}
+
 const captureBufferRect = (
   buffer: Uint8Array,
   bufferWidth: number,
@@ -598,9 +613,9 @@ const restoreBufferRect = (
 const renderFrequencyAnalyzer = (
   buffer: Uint8Array,
   width: number,
-  _height: number,
   node: ResolvedFrequencyAnalyzerNode,
   clipRect: Rect | null,
+  magnitudes: Float64Array,
 ): void => {
   const targetRect = intersectRect(node.contentBox, clipRect ?? node.contentBox)
   if (!targetRect || targetRect.width <= 0 || targetRect.height <= 0) return
@@ -608,15 +623,13 @@ const renderFrequencyAnalyzer = (
   const binWidth = Math.max(1, node.binWidth)
   const gap = Math.max(0, node.gap)
   const stride = binWidth + gap
-  const binCount = computeFrequencyAnalyzerBinCount(node.contentBox.width, binWidth, gap)
+  const binCount = magnitudes.length
   if (binCount <= 0) return
 
-  const spectrum = node.getSpectrum ? node.getSpectrum(binCount) : (node.spectrum ?? [])
   const colorStopCount = node.gradientColors.length
 
   for (let bin = 0; bin < binCount; bin += 1) {
-    const rawMagnitude = Number(spectrum[bin] ?? 0)
-    const visibleMagnitude = clamp(Math.max(node.minMagnitude, rawMagnitude), 0, 1)
+    const visibleMagnitude = magnitudes[bin] ?? 0
     if (visibleMagnitude <= 0) continue
 
     const barHeight = Math.min(
@@ -1887,6 +1900,8 @@ const renderNode = (
 
   if (node.kind === 'frequencyAnalyzer') {
     const analyzerClipRect = intersectRect(node.contentBox, clipRect ?? node.contentBox)
+    const magnitudes = new Float64Array(computeFrequencyAnalyzerBinCount(node.contentBox.width, node.binWidth, node.gap))
+    updateAnalyzerMagnitudes(node, magnitudes)
     const baseRect = analyzerClipRect
       ? { x: analyzerClipRect.x, y: analyzerClipRect.y, width: analyzerClipRect.width, height: analyzerClipRect.height }
       : null
@@ -1896,9 +1911,10 @@ const renderNode = (
         clipRect: analyzerClipRect,
         baseRect,
         basePixels: captureBufferRect(buffer, width, baseRect),
+        magnitudes,
       })
     }
-    renderFrequencyAnalyzer(buffer, width, height, node, analyzerClipRect)
+    renderFrequencyAnalyzer(buffer, width, node, analyzerClipRect, magnitudes)
     return
   }
 
@@ -2684,9 +2700,16 @@ class BitmapUiElementImpl implements BitmapUiElement {
 
   rebuildDynamic(): void {
     if (this.disposed || (this.dynamicRegions.size === 0 && this.frequencyAnalyzerStates.size === 0)) return
+    let changed = this.resolvedDynamicRects.size > 0
+    for (const state of this.frequencyAnalyzerStates.values()) {
+      const spectrumChanged = updateAnalyzerMagnitudes(state.node, state.magnitudes)
+      // The shared blue-noise image can finish loading between frames.
+      changed ||= spectrumChanged || state.node.dither === 'bluenoise'
+    }
+    if (!changed) return
     for (const state of this.frequencyAnalyzerStates.values()) {
       restoreBufferRect(this.pixelBuffer, this.textureWidth, state.baseRect, state.basePixels)
-      renderFrequencyAnalyzer(this.pixelBuffer, this.textureWidth, this.textureHeight, state.node, state.clipRect)
+      renderFrequencyAnalyzer(this.pixelBuffer, this.textureWidth, state.node, state.clipRect, state.magnitudes)
     }
     this.paintDynamicRegions()
     this.texture.needsUpdate = true

@@ -6,6 +6,7 @@ const writeFloat = (node: FloatNode, value: number): void => {
   ;(node as unknown as { value: number }).value = value
 }
 import { type BitmapUiElement, type BitmapUiElementUpdate, createBitmapUiElement } from './element'
+import { createBitmapUiScreenPresenter } from './screen-presenter'
 import type {
   BitmapUiDebugSnapshot,
   BitmapUiDocument,
@@ -80,7 +81,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
   readonly gpuScene: THREE.Scene
   readonly gpuCamera: THREE.OrthographicCamera
   readonly gpuTarget: THREE.RenderTarget
-  private readonly bitmapPlane: THREE.Mesh
+  private readonly bitmapPlane: THREE.Mesh<THREE.PlaneGeometry, MeshBasicNodeMaterial>
   private readonly bitmapRectXUniform: FloatNode
   private readonly bitmapRectYUniform: FloatNode
   private readonly bitmapRectWUniform: FloatNode
@@ -90,9 +91,7 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
   private crtLogicalHeight = 0
   private viewportWidth = 0
   private viewportHeight = 0
-  private screenQuad: THREE.Mesh | null = null
-  private screenQuadScene: THREE.Scene | null = null
-  private screenQuadCamera: THREE.OrthographicCamera | null = null
+  private screenPresenter: ReturnType<typeof createBitmapUiScreenPresenter> | null = null
 
   constructor(settings: BitmapUiSurfaceSettings) {
     this.element = createBitmapUiElement({
@@ -286,42 +285,32 @@ class BitmapUiSurfaceImpl implements BitmapUiSurface {
     if (this.disposed) return
     const prev = renderer.getRenderTarget()
     const prevAutoClear = renderer.autoClear
-    renderer.setRenderTarget(this.gpuTarget)
-    renderer.autoClear = true
-    renderer.render(this.bgScene, this.bgCamera)
-    renderer.autoClear = false
-    renderer.clearDepth()
-    renderer.render(this.gpuScene, this.gpuCamera)
-    renderer.autoClear = prevAutoClear
-    renderer.setRenderTarget(prev)
+    try {
+      renderer.setRenderTarget(this.gpuTarget)
+      renderer.autoClear = true
+      renderer.render(this.bgScene, this.bgCamera)
+      renderer.autoClear = false
+      renderer.clearDepth()
+      renderer.render(this.gpuScene, this.gpuCamera)
+    } finally {
+      renderer.autoClear = prevAutoClear
+      renderer.setRenderTarget(prev)
+    }
   }
 
   renderToScreen(renderer: WebGPURenderer): void {
     if (this.disposed) return
-    if (!this.screenQuad) {
-      const mat = new MeshBasicNodeMaterial()
-      mat.colorNode = texture(this.gpuTarget.texture) as never
-      mat.depthTest = false
-      mat.depthWrite = false
-      mat.needsUpdate = true
-      const geo = new THREE.PlaneGeometry(2, 2)
-      const uvAttr = geo.getAttribute('uv')
-      for (let i = 0; i < uvAttr.count; i++) {
-        uvAttr.setY(i, 1 - uvAttr.getY(i))
-      }
-      this.screenQuad = new THREE.Mesh(geo, mat)
-      this.screenQuadScene = new THREE.Scene()
-      this.screenQuadScene.add(this.screenQuad)
-      this.screenQuadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
-    }
-    renderer.setRenderTarget(null)
-    renderer.render(this.screenQuadScene!, this.screenQuadCamera!)
+    this.screenPresenter ??= createBitmapUiScreenPresenter(this.gpuTarget.texture)
+    this.screenPresenter.render(renderer)
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     this.element.dispose()
+    this.bitmapPlane.geometry.dispose()
+    this.bitmapPlane.material.dispose()
+    this.screenPresenter?.dispose()
     this.gpuTarget.dispose()
   }
 }
